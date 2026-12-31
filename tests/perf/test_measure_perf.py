@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # This file is part of Xpra.
-# Copyright (C) 2012, 2013 Antoine Martin <antoine@xpra.org>
+# Copyright (C) 2012 Antoine Martin <antoine@xpra.org>
 # Xpra is released under the terms of the GNU GPL v2, or, at your option, any
 # later version. See the file COPYING for details.
 #
@@ -42,8 +42,8 @@ import time
 import os.path
 from subprocess import Popen, PIPE, STDOUT
 
-from xpra.exit_codes import EXIT_STR
-from xpra.gtk_common.gtk_util import get_root_size
+from xpra.exit_codes import exit_str
+from xpra.gtk.util import get_root_size
 from xpra.log import Logger
 
 log = Logger("util")
@@ -59,7 +59,7 @@ def getoutput(cmd, env=None):
     code = process.poll()
     if code!=0:
         raise Exception("command '%s' returned error code %i: %s, out=%s, err=%s" %
-                        (cmd, code, EXIT_STR.get(code), out, err))
+                        (cmd, code, exit_str(code), out, err))
     return out
 
 def get_config(config_name):
@@ -106,15 +106,7 @@ XPRA_SPEAKER_OPTIONS = [None]
 XPRA_MICROPHONE_OPTIONS = [None]
 if config.TEST_SOUND:
     from xpra.sound.gstreamer_util import CODEC_ORDER, has_codec
-    if XPRA_VERSION_NO>=[0, 9]:
-        #0.9 onwards supports all codecs defined:
-        XPRA_SPEAKER_OPTIONS = [x for x in CODEC_ORDER if has_codec(x)]
-    elif XPRA_VERSION_NO==[0, 8]:
-        #only mp3 works in 0.8:
-        XPRA_SPEAKER_OPTIONS = ["mp3"]
-    else:
-        #none before that
-        XPRA_SPEAKER_OPTIONS = [None]
+    XPRA_SPEAKER_OPTIONS = [x for x in CODEC_ORDER if has_codec(x)]
 
 if config.XPRA_USE_PASSWORD:
     password_filename = "./test-password.txt"
@@ -246,25 +238,18 @@ if err:
         VNCVIEWER_VERSION = "TigerVNC Viewer %s" % (v_lines[0].split()[5])
 print ("VNCVIEWER_VERSION=%s" % VNCVIEWER_VERSION)
 
-#get svnversion, prefer directly from svn:
 try:
-    SVN_VERSION = getoutput(["svnversion", "-n"]).split(":")[-1].strip()
-except:
-    SVN_VERSION = ""
-if not SVN_VERSION:
-    #fallback to getting it from xpra's src_info:
-    try:
-        from xpra.src_info import REVISION, LOCAL_MODIFICATIONS
-        SVN_VERSION = 'r%s' % REVISION
-        if LOCAL_MODIFICATIONS:
-            SVN_VERSION += "M"
-    except:
-        pass
-if not SVN_VERSION:
+    from xpra.src_info import REVISION, LOCAL_MODIFICATIONS
+    VERSION = 'r%s' % REVISION
+    if LOCAL_MODIFICATIONS:
+        VERSION += "M"
+except Exception:
+    VERSION = ""
+if not VERSION:
     #fallback to running python:
-    SVN_VERSION = getoutput(["python", "-c",
+    VERSION = getoutput(["python", "-c",
                              "from xpra.src_info import REVISION,LOCAL_MODIFICATIONS;print(('r%s%s' % (REVISION, ' M'[int(bool(LOCAL_MODIFICATIONS))])).strip())"])
-print("Found xpra revision: '%s'" % str(SVN_VERSION))
+print("Found xpra revision: '%s'" % str(VERSION))
 
 WINDOW_MANAGER = os.environ.get("DESKTOP_SESSION", "unknown")
 
@@ -494,11 +479,10 @@ def with_server(start_server_command, stop_server_commands, in_tests, get_stats_
                             "Server Version" : server_version,
                             "Client Version" : client_version,
                             "Custom Params"  : config.CUSTOM_PARAMS,
-                            "SVN Version"    : SVN_VERSION,
+                            "Version"    : VERSION,
                             "Encoding"       : encoding,
                             "Quality"        : quality,
                             "Speed"          : speed,
-                            "OpenGL"         : opengl,
                             "Test Command"   : get_command_name(test_command),
                             "Sample Duration (s)"    : config.MEASURE_TIME,
                             "Sample Time (epoch)"    : time.time(),
@@ -571,7 +555,7 @@ def get_command_name(command_arg):
         name = config.TEST_NAMES.get(command_arg)
         if name:
             return  name
-    except:
+    except Exception:
         pass
     if isinstance(command_arg, list):
         c = command_arg[0]              #["/usr/bin/xterm", "blah"] -> "/usr/bin/xterm"
@@ -584,23 +568,13 @@ def get_auth_args(server=True):
     cmd = []
     if config.XPRA_USE_PASSWORD:
         if server:
-            if XPRA_VERSION_NO>=[0, 15]:
-                cmd.append("--auth=none")
-                cmd.append("--tcp-auth=file,filename=%s" % password_filename)
-            elif XPRA_VERSION_NO>=[0, 15]:
-                cmd.append("--auth=none")
-                cmd.append("--tcp-auth=file")
-                cmd.append("--password-file=%s" % password_filename)
-            elif XPRA_VERSION_NO>=[0, 14]:
-                cmd.append("--auth=file")
-                cmd.append("--password-file=%s" % password_filename)
+            cmd.append("--auth=none")
+            cmd.append("--tcp-auth=file,filename=%s" % password_filename)
         else:
             cmd.append("--password-file=%s" % password_filename)
     return cmd
 
 def xpra_get_stats(initial_stats=None, all_stats=[]):
-    if XPRA_VERSION_NO<[0, 3]:
-        return  {}
     info_cmd = XPRA_INFO_COMMAND[:] + get_auth_args(False)
     out = getoutput(info_cmd)
     if not out:
@@ -687,14 +661,14 @@ def xpra_get_stats(initial_stats=None, all_stats=[]):
 
     for prefix, op in (("Min", min), ("Max", max), ("Avg", avg)):
         add(prefix, op, "Batch Delay (ms)",         ["client.batch.delay.%s", "batch.delay.%s", "batch_delay.%s", "%s_batch_delay"])
-        add(prefix, op, "Actual Batch Delay (ms)",  ["client.window.?[\\d+].batch.actual_delays.%s", "client.batch.actual_delay.%s", "batch.actual_delay.%s"])
+        add(prefix, op, "Actual Batch Delay (ms)",  ["client.window.windows.?[\\d+].batch.actual_delays.%s", "client.window.?[\\d+].batch.actual_delays.%s", "client.batch.actual_delay.%s", "batch.actual_delay.%s"])
         add(prefix, op, "Client Latency (ms)",      ["client.connection.client.latency.%s", "client.latency.%s", "client_latency.%s", "%s_client_latency"])
         add(prefix, op, "Client Ping Latency (ms)", ["client.connection.client.ping_latency.%s", "client.ping_latency.%s", "client_ping_latency.%s"])
         add(prefix, op, "Server Ping Latency (ms)", ["client.connection.server.ping_latency.%s", "server.ping_latency.%s", "server_ping_latency.%s", "server_latency.%s", "%s_server_latency"])
         add(prefix, op, "Damage Latency (ms)",      ["client.damage.in_latency.%s", "damage.in_latency.%s", "damage_in_latency.%s"])
 
-        add(prefix, op, "Quality",                  [r"^client.window.?[\d+].encoding.quality.%s$", r"^window[\d+].encoding.quality.%s$"])
-        add(prefix, op, "Speed",                    [r"^client.window.?[\d+].encoding.speed.%s$", r"^window[\d+].encoding.speed.%s$"])
+        add(prefix, op, "Quality",                  [r"^client.window.windows.?[\d+].encoding.quality.%s$", r"^client.window.?[\d+].encoding.quality.%s$", r"^window[\d+].encoding.quality.%s$"])
+        add(prefix, op, "Speed",                    [r"^client.window.windows.?[\d+].encoding.speed.%s$", r"^client.window.?[\d+].encoding.speed.%s$", r"^window[\d+].encoding.speed.%s$"])
 
     def addset(name, prop_name):
         regex = re.compile(prop_name)
@@ -727,8 +701,7 @@ def get_xpra_start_server_command():
                    +" +extension RENDER"
                    +" -logfile %s" % config.XORG_LOG
                    +" -config %s" % config.XORG_CONFIG)
-    if XPRA_VERSION_NO>=[0, 5]:
-        cmd.append("--no-notifications")
+        cmd.append("--no-notification")
     cmd += get_auth_args(True)
     cmd.append("--no-pulseaudio")
     cmd += ["start", ":%s" % config.DISPLAY_NO]
@@ -790,10 +763,7 @@ def test_xpra():
                                                             cmd.append("tcp:%s:%s" % (config.IP, config.PORT))
                                                         else:
                                                             cmd.append(":%s" % (config.DISPLAY_NO))
-                                                        if XPRA_VERSION_NO>=[0, 15]:
-                                                            cmd.append("--readonly=yes")
-                                                        else:
-                                                            cmd.append("--readonly")
+                                                        cmd.append("--readonly=yes")
                                                         cmd += get_auth_args(False)
                                                         if packet_encoders:
                                                             cmd += ["--packet-encoders=%s" % packet_encoders]
@@ -801,45 +771,36 @@ def test_xpra():
                                                             cmd += ["--compressors=%s" % comp]
                                                         if compression is not None:
                                                             cmd += ["-z", str(compression)]
-                                                        if XPRA_VERSION_NO>=[0, 3]:
-                                                            cmd.append("--enable-pings")
-                                                            cmd.append("--no-clipboard")
-                                                        if XPRA_VERSION_NO>=[0, 5]:
-                                                            cmd.append("--no-bell")
-                                                            cmd.append("--no-cursors")
-                                                            cmd.append("--no-notifications")
-                                                        if XPRA_VERSION_NO>=[0, 12]:
-                                                            if config.XPRA_MDNS:
-                                                                cmd.append("--mdns")
-                                                            else:
-                                                                cmd.append("--no-mdns")
-                                                        if XPRA_VERSION_NO>=[0, 8] and encryption:
+                                                        cmd.append("--enable-pings")
+                                                        cmd.append("--no-clipboard")
+                                                        cmd.append("--no-bell")
+                                                        cmd.append("--no-cursors")
+                                                        cmd.append("--no-notification")
+                                                        if config.XPRA_MDNS:
+                                                            cmd.append("--mdns")
+                                                        else:
+                                                            cmd.append("--no-mdns")
+                                                        if encryption:
                                                             cmd.append("--encryption=%s" % encryption)
                                                         if speed>=0:
                                                             cmd.append("--speed=%s" % speed)
                                                         if quality>=0:
-                                                            if XPRA_VERSION_NO>=[0, 7]:
-                                                                cmd.append("--quality=%s" % quality)
-                                                            else:
-                                                                cmd.append("--jpeg-quality=%s" % quality)
+                                                            cmd.append("--quality=%s" % quality)
                                                             name = "%s-%s" % (encoding, quality)
                                                         else:
                                                             name = encoding
                                                         if speaker is None:
-                                                            if XPRA_VERSION_NO>=[0, 8]:
-                                                                cmd.append("--no-speaker")
+                                                            cmd.append("--no-speaker")
                                                         else:
                                                             cmd.append("--speaker-codec=%s" % speaker)
                                                         if mic is None:
-                                                            if XPRA_VERSION_NO>=[0, 8]:
-                                                                cmd.append("--no-microphone")
+                                                            cmd.append("--no-microphone")
                                                         else:
                                                             cmd.append("--microphone-codec=%s" % mic)
                                                         if encoding!="mmap":
                                                             cmd.append("--no-mmap")
                                                             cmd.append("--encoding=%s" % encoding)
-                                                        if XPRA_VERSION_NO>=[0, 9]:
-                                                            cmd.append("--opengl=%s" % opengl)
+                                                        cmd.append("--opengl=%s" % opengl)
 
                                                         full_test_name = "%6s %s" % (name, test_name)
                                                         tests.append(
@@ -862,7 +823,7 @@ def get_x11_client_window_info(display, *app_name_strings):
             continue
         found = True
         for x in app_name_strings:
-            if not line.find(x)>=0:
+            if line.find(x)<0:
                 found = False
                 break
         if not found:
@@ -937,7 +898,7 @@ def get_vnc_stats(initial_stats=None, all_stats=[]):
                 out = f.read()
             #print("get_vnc_stats(%s) tcbench output=%s" % (last_record, out))
             for line in out.splitlines():
-                if not line.find("Frames/sec:")>=0:
+                if line.find("Frames/sec:")<0:
                     continue
                 parts = line.split()
                 regions_s = parts[-1]
@@ -988,8 +949,8 @@ def test_vnc():
                             test_name = "vnc (%s - %s - %s - compression=%s - %s - %s)" % \
                                         (command_name, encoding, zlibtxt,
                                          compression, jpegtxt, trickle_str(down, up, latency))
-                            tests.append((test_name, "vnc", XVNC_VERSION, VNCVIEWER_VERSION, \
-                                          encoding, False, compression, None, False, \
+                            tests.append((test_name, "vnc", XVNC_VERSION, VNCVIEWER_VERSION,
+                                          encoding, False, compression, None, False,
                                           (down,up,latency), x11_test_command, cmd))
     return with_server(config.XVNC_SERVER_START_COMMAND, config.XVNC_SERVER_STOP_COMMANDS, tests, get_vnc_stats)
 
@@ -1024,7 +985,7 @@ def main():
     print(out_line)
     out_lines.append(out_line)
 
-    def s(x):
+    def s(x) -> str:
         if x is None:
             return ""
         if isinstance(x, (list, tuple, set)):

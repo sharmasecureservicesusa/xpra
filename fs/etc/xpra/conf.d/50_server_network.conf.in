@@ -23,8 +23,11 @@ bind = %(bind)s
 #auth=fail
 #auth=reject
 #auth=allow
-#auth=file
-#auth=multifile
+#auth=file(filename=/path/to/password-file)
+#auth=multifile(filename=/path/to/multi-password-file)
+#auth=sqlite(filename=/path/to/userlist.sdb)
+#auth=peercred
+#auth=peercred(uid=username)
 #auth=sys
 #auth=none
 
@@ -46,6 +49,13 @@ min-port = 1024
 
 # Authentication module to use for TCP sockets (see 'auth'):
 #tcp-auth=none
+#tcp-auth=file(filename=/path/to/password-file)
+# Modules can be chained by repeating the option:
+# they run in the order listed and they must all pass.
+# 'ratelimit' rejects the clients that keep failing to authenticate,
+# it does not authenticate anyone: list it first, before a real module:
+#tcp-auth=ratelimit
+#tcp-auth=file(filename=/path/to/password-file)
 
 
 ########################################################################
@@ -59,6 +69,10 @@ min-port = 1024
 
 # To secure SSL sockets (see 'auth'):
 #ssl-auth=none
+#ssl-auth=sys
+# with stricter limits, and counting each IPv6 /64 subnet as a single client:
+#ssl-auth=ratelimit(max-failures=3,window=300,ipv6-prefix=64)
+#ssl-auth=sys
 
 # To support SSL on TCP sockets:
 # (requires a certificate)
@@ -79,11 +93,7 @@ ssl = auto
 
 
 ########################################################################
-# html / tcp-proxy:
-
-# Where to send non xpra clients:
-# (can be used to share the port with a web server)
-#tcp-proxy = 127.0.0.1:80
+# html
 
 # Respond to HTTP requests on the TCP ports (requires bind-tcp):
 #html = no
@@ -91,10 +101,31 @@ ssl = auto
 #html = /var/www/htdocs/
 html = auto
 
-# Which builtin http scripts to allow:
+# Control which HTTP scripts are available to unauthenticated
+# HTML5 clients connecting to an xpra server:
 #http-scripts=no
 #http-scripts=Status,Info
 http-scripts = all
+
+# Hostnames and IP literals that this server accepts in HTTP requests.
+# Use the names clients connect to, including the public name forwarded by a reverse proxy.
+# List exact hostnames or IP literals without ports. Enclose IPv6 addresses in brackets.
+# A wildcard accepts any hostname and logs a warning on the first wildcard match.
+#http-hosts=desktop.example,localhost,127.0.0.1,[::1]
+http-hosts = *
+
+# Which origins are allowed to open websocket connections from a browser.
+# 'auto' only allows the html5 client pages served by this server,
+# which prevents any other website from connecting to your sessions.
+# Set this if the html5 client is served from another host or port:
+#http-origin=https://desktop.example
+#http-origin=any
+# Only browsers send an 'Origin' header: add 'strict' to also reject
+# the websocket connections that don't have one.
+# (xpra clients then need XPRA_WEBSOCKET_HEADERS_MODULES=origin)
+#http-origin=strict
+#http-origin=strict,https://desktop.example
+http-origin = auto
 
 ########################################################################
 # RFB upgrades

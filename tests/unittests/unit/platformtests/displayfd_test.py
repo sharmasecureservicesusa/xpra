@@ -8,10 +8,38 @@ import os
 import tempfile
 import unittest
 
-from xpra.os_util import load_binary_file
-from xpra.platform.displayfd import write_displayfd, read_displayfd
+from xpra.util.io import load_binary_file
+from xpra.platform.displayfd import write_displayfd, read_displayfd, parse_displayfd
+
 
 class DisplayFDTest(unittest.TestCase):
+
+    def test_parse(self):
+        errors = []
+        self.assertEqual(parse_displayfd(b"42\n", errors.append), 42)
+        self.assertEqual(errors, [])
+        for value in (b"", b"42", b"invalid\n", b"-1\n", b"65536\n"):
+            with self.subTest(value=value):
+                errors.clear()
+                self.assertEqual(parse_displayfd(value, errors.append), -1)
+                self.assertTrue(errors)
+
+    def test_pipe_roundtrip(self):
+        r_pipe, w_pipe = os.pipe()
+        self.assertTrue(write_displayfd(w_pipe, "77"))
+        try:
+            self.assertEqual(read_displayfd(r_pipe), b"77\n")
+        finally:
+            os.close(r_pipe)
+
+    def test_pipe_roundtrip_wayland(self):
+        # longer than the 8 bytes we used to stop at:
+        r_pipe, w_pipe = os.pipe()
+        self.assertTrue(write_displayfd(w_pipe, "wayland-12"))
+        try:
+            self.assertEqual(read_displayfd(r_pipe), b"wayland-12\n")
+        finally:
+            os.close(r_pipe)
 
     def test_write(self):
         temp = tempfile.NamedTemporaryFile(prefix="xpra.", suffix=".displayfd-test", delete=False)
@@ -32,8 +60,8 @@ class DisplayFDTest(unittest.TestCase):
 
     def test_read(self):
         display = ":999"
+        f = tempfile.NamedTemporaryFile(prefix="xpra.", suffix=".displayfd-test", delete=False)
         try:
-            f = tempfile.NamedTemporaryFile(prefix="xpra.", suffix=".displayfd-test", delete=False)
             f.write((display+"\n").encode())
             f.close()
             fd = os.open(f.name, os.O_RDONLY)
@@ -46,6 +74,7 @@ class DisplayFDTest(unittest.TestCase):
 
 def main():
     unittest.main()
+
 
 if __name__ == '__main__':
     main()

@@ -11,7 +11,7 @@
 	<key>CFBundleName</key>
 	<string>Xpra</string>
 	<key>CFBundleGetInfoString</key>
-	<string>%VERSION%-r%REVISION% (c) 2012-2020 https://xpra.org/</string>
+	<string>%VERSION%-r%REVISION% (c) 2012-2026 https://xpra.org/</string>
 	<key>CFBundleIconFile</key>
 	<string>xpra.icns</string>
 	<key>CFBundleIdentifier</key>
@@ -27,7 +27,7 @@
 	<key>CFBundleSignature</key>
 	<string>xpra</string>
 	<key>NSHumanReadableCopyright</key>
-	<string>Copyright 2012-2020 Antoine Martin antoine@xpra.org, GNU General Public License.</string>
+	<string>Copyright 2012-2026 Antoine Martin antoine@xpra.org, GNU General Public License.</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>10.12</string>
 	<key>LSUIElement</key>
@@ -36,6 +36,12 @@
 	<string>NSApplication</string>
 	<key>NSHighResolutionCapable</key>
 	<string>True</string>
+       <key>NSMicrophoneUsageDescription</key>
+       <string>Xpra can forward your microphone to the remote session.</string>
+       <key>NSCameraUsageDescription</key>
+       <string>Xpra can forward your webcam to the remote session.</string>
+       <key>NSLocalNetworkUsageDescription</key>
+       <string>Xpra connects to sessions running on other computers on your local network.</string>
 	<key>ITSAppUsesNonExemptEncryption</key>
 	<false/>
 	<key>LSApplicationCategoryType</key>

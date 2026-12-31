@@ -6,11 +6,10 @@
 
 import os
 
-from xpra.os_util import strtobytes
+from xpra.util.str_fn import strtobytes
 
 
-def get_headers(host, port):  #pylint: disable=unused-argument
-    headers = {}
-    if "XPRA_WS_COOKIE" in os.environ:
-        headers[b"Cookie"] = strtobytes(os.environ['XPRA_WS_COOKIE'])
-    return headers
+def get_headers(host: str, port: int) -> dict[bytes, bytes]:    # pylint: disable=unused-argument
+    if cookie := os.environ.get("XPRA_WS_COOKIE", ""):
+        return {b"Cookie": strtobytes(cookie)}
+    return {}

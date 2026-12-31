@@ -8,7 +8,7 @@
 		<!-- Comment this out to keep the install names in binaries.  -->
 		<run-install-name-tool/>
 
-		<launcher-script>${project}/Helpers/Launcher</launcher-script>
+		<gtk>gtk+-3.0</gtk>
 	</meta>
 
 	<plist>${project}/Info.plist</plist>
@@ -17,20 +17,10 @@
 	</main-binary>
 
 	<!-- We need to pack our own Python to avoid compatibility problems. -->
-	<binary dest="${bundle}/Contents/Resources/bin/Python">
-		${prefix}/bin/${env:PYTHON}
+	<binary dest="${bundle}/Contents/Frameworks/bin/Python">
+		${env:PYTHON}
 	</binary>
 
-	<data dest="${bundle}/Contents/MacOS/">
-		${project}/Helpers/Xpra
-	</data>
-	<data dest="${bundle}/Contents/MacOS/">
-		${project}/Helpers/PythonExecWrapper
-	</data>
-
-	<binary>
-		${prefix}/lib/gdk-pixbuf-2.0/2.10.0/loaders/*.so
-	</binary>
 	<!-- Copy in libpyglib, which will pull in other dependencies we need -->
 	<binary>
 		${prefix}/lib/libpyglib-*.dylib
@@ -48,13 +38,13 @@
 		${prefix}/lib/libgtkmacintegration-gtk3*.dylib
 	</binary>
 	<binary>
- 		${prefix}/lib/libexpat.*.dylib
+		${prefix}/lib/libexpat.*.dylib
 	</binary>
 	<binary>
- 		${prefix}/lib/libjpeg.*.dylib
+		${prefix}/lib/libjpeg.*.dylib
 	</binary>
 	<binary>
- 		${prefix}/lib/libturbojpeg.*.dylib
+		${prefix}/lib/libturbojpeg.*.dylib
 	</binary>
 	<binary>
 		${prefix}/lib/libtiff.*.dylib
@@ -75,19 +65,22 @@
 		${prefix}/lib/libyuv*.dylib
 	</binary>
 	<binary>
-		${prefix}/lib/libavcodec.*.dylib
-	</binary>
-	<binary>
-		${prefix}/lib/libavformat.*.dylib
-	</binary>
-	<binary>
-		${prefix}/lib/libswscale.*.dylib
-	</binary>
-	<binary>
 		${prefix}/lib/libvpx.*.dylib
 	</binary>
 	<binary>
-		${prefix}/lib/libwebp.*dylib
+		${prefix}/lib/libaom.*.dylib
+	</binary>
+	<binary>
+		${prefix}/lib/libdav1d.*.dylib
+	</binary>
+	<binary>
+		${prefix}/lib/libavif.*.dylib
+	</binary>
+	<binary>
+		${prefix}/lib/libopenjph.*.dylib
+	</binary>
+	<binary>
+		${prefix}/lib/libwebp*dylib
 	</binary>
 	<binary>
 		${prefix}/lib/libgst*.dylib
@@ -99,10 +92,13 @@
 		${prefix}/lib/libz*.dylib
 	</binary>
 	<binary>
-		${prefix}/lib/liblzo*.dylib
+		${prefix}/lib/liblz4*.dylib
 	</binary>
 	<binary>
-		${prefix}/lib/liblz4*.dylib
+		${prefix}/lib/libbrotli*.dylib
+	</binary>
+	<binary>
+		${prefix}/lib/libxxhash*.dylib
 	</binary>
 	<binary>
 		${prefix}/lib/libssl*.dylib
@@ -115,19 +111,19 @@
 	</binary>
 
 	<binary>
-		${prefix}/lib/gstreamer-1.0/*.so
+		${prefix}/lib/gstreamer-1.0/*.dylib
 	</binary>
 
-	<binary dest="${bundle}/Contents/Resources/bin/gst-plugin-scanner-1.0">
+	<binary dest="${bundle}/Contents/Frameworks/bin/gst-plugin-scanner">
 		${prefix}/libexec/gstreamer-1.0/gst-plugin-scanner
 	</binary>
-	<binary dest="${bundle}/Contents/Resources/bin/gst-launch-1.0">
+	<binary dest="${bundle}/Contents/Frameworks/bin/gst-launch-1.0">
 		${prefix}/bin/gst-launch-1.0
 	</binary>
-	<binary dest="${bundle}/Contents/Resources/bin/gst-inspect-1.0">
+	<binary dest="${bundle}/Contents/Frameworks/bin/gst-inspect-1.0">
 		${prefix}/bin/gst-inspect-1.0
 	</binary>
-	<binary dest="${bundle}/Contents/Resources/bin/sshpass">
+	<binary dest="${bundle}/Contents/Frameworks/bin/sshpass">
 		${prefix}/bin/sshpass
 	</binary>
 
@@ -154,7 +150,7 @@
 	</data>
 
 	<icon-theme icons="auto">
-		Tango
+		Adwaita
 	</icon-theme>
 
 </app-bundle>

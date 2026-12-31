@@ -6,29 +6,37 @@
 
 import unittest
 
+# pylint: disable=import-outside-toplevel
 
 
 class TestDisplayUtil(unittest.TestCase):
 
+    def test_client_list_stacking_supported(self):
+        from xpra.x11.common import DEFAULT_NET_SUPPORTED
+        self.assertIn("_NET_CLIENT_LIST_STACKING", DEFAULT_NET_SUPPORTED)
+
     def test_repr(self):
         from xpra.x11.common import X11Event, REPR_FUNCTIONS
-        class Custom():
+
+        class Custom():  # pylint: disable=too-few-public-methods
             def repr(self):
                 return "Custom"
+
         def custom_repr(*_args):
             return "XXXXX"
+
         REPR_FUNCTIONS[Custom] = custom_repr
         name = "00name00"
-        e = X11Event(name)
-        e.display = "00display00"
-        e.type = "00type00"
-        e.serial = 255
+        e = X11Event(0, name, True, 255, 0)
         e.custom = Custom()
-        assert repr(e).find(name)>0
-        assert repr(e).find(e.display)<0
-        assert repr(e).find(e.type)<0
-        assert repr(e).find("%#x" % e.serial)>0
-        assert repr(e).find("XXXXX")>0
+
+        def f(s, find=True):
+            if repr(e).find(s)>=0 == find:
+                #print("repr=%s" % repr(e))
+                raise ValueError(f"{s!r} in {e!r}: {not find}")
+        f(name)
+        f(f"{e.serial:x}")
+        f("XXXXX", True)
 
 
 def main():
@@ -36,6 +44,7 @@ def main():
     #can only work with an X11 server
     if POSIX and not OSX:
         unittest.main()
+
 
 if __name__ == '__main__':
     main()

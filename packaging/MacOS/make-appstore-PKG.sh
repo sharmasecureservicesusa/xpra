@@ -65,17 +65,13 @@ helper_wrapper "sshpass" "C"
 #make it work with a symlink (ugly hack):
 ln -sf . appstore/Xpra.app/Contents/Resources/Resources
 
-#keep only one binary in MacOS:
-rm -f appstore/Xpra.app/Contents/MacOS/*
-gcc -arch i386 -o "appstore/Xpra.app/Contents/MacOS/Launcher" "./Shell-wrapper.c"
-
 echo "MacOS:"
 ls -la@ appstore/Xpra.app/Contents/MacOS
 echo
 echo "Helpers:"
 ls -la@ appstore/Xpra.app/Contents/Helpers
 
-#sound sub-app has a different binary: "Xpra":
+#audio sub-app has a different binary: "Xpra":
 rm -fr ./appstore/Xpra.app/Contents/Xpra_NoDock.app/Contents/MacOS
 mkdir ./appstore/Xpra.app/Contents/Xpra_NoDock.app/Contents/MacOS
 gcc -arch i386 -o "appstore/Xpra.app/Contents/Xpra_NoDock.app/Contents/MacOS/Xpra" "./Shell-wrapper.c" -sectcreate __TEXT __info_plist appstore/Xpra.app/Contents/Xpra_NoDock.app/Contents/Info.plist

@@ -1,22 +1,28 @@
 [Unit]
 Description=Xpra System Server
 Wants=avahi-daemon.socket
-Documentation=https://xpra.org/trac/wiki/Service man:xpra
+Documentation=https://xpra-org.github.io/xpra/Usage/Service.html man:xpra
 After=network.target xpra.socket
 Requires=xpra.socket
 
 [Service]
 Type=simple
+WorkingDirectory=-/run/xpra/proxy
 EnvironmentFile=-/etc/sysconfig/xpra
 ExecStart=/usr/bin/xpra proxy :14500 --daemon=no \
     --tcp-auth=${TCP_AUTH} \
-    --ssl-cert=/etc/xpra/ssl-cert.pem --ssl=on \
-    --bind=none --auth=${AUTH} --socket-dirs=/run/xpra --socket-permissions=666 \
-    --log-dir=/var/log --pidfile=/run/xpra/proxy.pid --debug=${DEBUG}
+    --bind=none --auth=${AUTH} --socket-permissions=666 \
+    --ssl-cert=/etc/xpra/ssl/cert.pem --ssl-key=/etc/xpra/ssl/key.pem --ssl=on \
+    --log-dir=/var/log --pidfile=/run/xpra/proxy/server.pid --debug=${DEBUG}
+#    --bind-quic=*:14500 --quic-auth=${QUIC_AUTH} \
+# `--bind-quic` is not enabled by default because it requires `python3-aioquic`,
+# which is not packaged in Ubuntu before 24.04 nor in Debian Bookworm,
+# it is also problematic to install on RHEL and clones.
+#
 #rely on SIGKILL which returns 128+15=143
 SuccessExitStatus=0 143
 Restart=on-abnormal
-PIDFile=/run/xpra/proxy.pid
+PIDFile=/run/xpra/proxy/server.pid
 ProtectSystem=strict
 ReadWritePaths=/run/xpra /tmp
 #PrivateDevices=true

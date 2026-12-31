@@ -1,21 +1,29 @@
 # This file is part of Xpra.
-# Copyright (C) 2014-2018 Antoine Martin <antoine@xpra.org>
+# Copyright (C) 2014 Antoine Martin <antoine@xpra.org>
 # Xpra is released under the terms of the GNU GPL v2, or, at your option, any
 # later version. See the file COPYING for details.
 
-#cython: auto_pickle=False, cdivision=True, language_level=3
+from collections.abc import Sequence
 
 from xpra.log import Logger
 log = Logger("encoder", "webp")
 
-from xpra.codecs.image_wrapper import ImageWrapper
-from xpra.buffers.membuf cimport memalign, memory_as_pybuffer  #pylint: disable=syntax-error
+from xpra.util.env import envbool
+from xpra.util.objects import typedict
+from xpra.common import SizedBuffer
+from xpra.codecs.constants import check_image_size
+from xpra.codecs.image import ImageWrapper
+from xpra.codecs.debug import may_save_image
+from cpython.buffer cimport PyBUF_WRITE
+from cpython.memoryview cimport PyMemoryView_FromMemory
+from xpra.buffers.membuf cimport memalign, memfree, buffer_context
 
+from xpra.codecs.argb.argb cimport show_plane_range
 from libc.stdint cimport uint8_t, uint32_t, uintptr_t
-from libc.stdlib cimport free
 
-cdef extern from *:
-    ctypedef unsigned long size_t
+DEF ALIGN = 4
+
+cdef uint8_t SHOW_PLANE_RANGES = envbool("XPRA_SHOW_PLANE_RANGES", False)
 
 
 cdef extern from "webp/decode.h":
@@ -73,11 +81,8 @@ cdef extern from "webp/decode.h":
         int has_alpha                   #True if the bitstream contains an alpha channel.
         int has_animation               #True if the bitstream is an animation.
         #Unused for now:
-        int bitstream_version           #should be 0 for now. TODO(later)
-        int no_incremental_decoding     #if true, using incremental decoding is not recommended.
-        int rotate                      #TODO(later)
-        int uv_sampling                 #should be 0 for now. TODO(later)
-        uint32_t pad[2]                 #padding for later use
+        int format
+        uint32_t pad[5]                 #padding for later use
 
     ctypedef struct WebPRGBABuffer:     #view as RGBA
         uint8_t* rgba                   #pointer to RGBA samples
@@ -119,13 +124,13 @@ cdef extern from "webp/decode.h":
     VP8StatusCode WebPGetFeatures(const uint8_t* data, size_t data_size,
                                   WebPBitstreamFeatures* features)
 
-    int WebPInitDecoderConfig(WebPDecoderConfig* config)
+    int WebPInitDecoderConfig(WebPDecoderConfig* config) nogil
     VP8StatusCode WebPDecode(const uint8_t* data, size_t data_size,
-                                      WebPDecoderConfig* config)
+                                      WebPDecoderConfig* config) nogil
     void WebPFreeDecBuffer(WebPDecBuffer* buffer)
 
 
-ERROR_TO_NAME = {
+ERROR_TO_NAME: dict[int, str] = {
 #VP8_STATUS_OK
     VP8_STATUS_OUT_OF_MEMORY        : "out of memory",
     VP8_STATUS_INVALID_PARAM        : "invalid parameter",
@@ -134,198 +139,237 @@ ERROR_TO_NAME = {
     VP8_STATUS_SUSPENDED            : "suspended",
     VP8_STATUS_USER_ABORT           : "user abort",
     VP8_STATUS_NOT_ENOUGH_DATA      : "not enough data",
-    }
+}
 
-def get_version():
+
+def get_version() -> tuple[int, int, int]:
     cdef int version = WebPGetDecoderVersion()
     log("WebPGetDecoderVersion()=%#x", version)
     return (version >> 16) & 0xff, (version >> 8) & 0xff, version & 0xff
 
-def get_info():
-    return  {
+
+def get_info() -> dict[str, Any]:
+    return {
         "version"      : get_version(),
         "encodings"    : get_encodings(),
-        }
+    }
 
-def webp_check(int ret):
+
+cdef inline void webp_check(int ret):
     if ret==0:
         return
     err = ERROR_TO_NAME.get(ret, ret)
-    raise Exception("error: %s" % err)
+    raise RuntimeError("error: %s" % err)
 
-def get_encodings():
-    return ["webp"]
 
-cdef inline int roundup(int n, int m):
+def get_encodings() -> Sequence[str]:
+    return ("webp", )
+
+
+cdef inline int roundup(int n, int m) noexcept nogil:
     return (n + m - 1) & ~(m - 1)
 
 
-cdef class WebpBufferWrapper:
-    """
-        Opaque object wrapping the buffer,
-        calling free will free the underlying memory.
-    """
+def decompress_to_rgb(data: SizedBuffer, options: typedict) -> ImageWrapper:
+    cdef int has_alpha = options.boolget("has_alpha", False)
+    rgb_format = options.strget("rgb_format", "BGRA" if has_alpha else "BGRX")
+    if rgb_format not in ("RGBX", "RGBA", "BGRA", "BGRX", "RGB", "BGR"):
+        raise ValueError(f"unsupported rgb format {rgb_format!r}")
+    #we always decode to 4 bytes per pixel,
+    #"RGB" and "BGR" just end up with an extra padding byte:
+    cdef WEBP_CSP_MODE colorspace = MODE_RGBA if rgb_format.startswith("RGB") else MODE_BGRA
+    cdef int stride = 0
+    cdef size_t size = 0
+    cdef VP8StatusCode ret = 0
+    cdef size_t data_len = 0
+    cdef const uint8_t* data_buf = NULL
+    cdef uint8_t *buf = NULL
 
-    cdef uintptr_t buffer_ptr
-    cdef size_t size
-
-    def __cinit__(self, uintptr_t buffer_ptr, size_t size):
-        self.buffer_ptr = buffer_ptr
-        self.size = size
-
-    def __del__(self):
-        assert self.buffer_ptr==0, "WebpBufferWrapper out of scope before being freed!"
-
-    def get_pixels(self):
-        assert self.buffer_ptr>0, "WebpBufferWrapper has already been freed!"
-        return memory_as_pybuffer(<void *> self.buffer_ptr, self.size, True)
-
-    def free(self):
-        if self.buffer_ptr!=0:
-            free(<void *>self.buffer_ptr)
-            self.buffer_ptr = 0
-
-
-def decompress(data, has_alpha, rgb_format=None, rgb_formats=()):
-    """
-        This returns a WebpBufferWrapper, you MUST call free() on it
-        once the pixel buffer can be freed.
-    """
     cdef WebPDecoderConfig config
     config.options.use_threads = 1
     WebPInitDecoderConfig(&config)
-    webp_check(WebPGetFeatures(data, len(data), &config.input))
-    log("webp decompress found features: width=%4i, height=%4i, has_alpha=%-5s, input rgb_format=%s", config.input.width, config.input.height, bool(config.input.has_alpha), rgb_format)
 
-    cdef int stride = 4 * config.input.width
-    config.output.colorspace = MODE_bgrA
-    if has_alpha:
-        if len(rgb_format or "")!=4:
-            #use default if the format given is not valid:
-            out_format = "BGRA"
-        else:
-            out_format = rgb_format
-    else:
-        noalpha_format = (rgb_format or "").replace("A", "").replace("X", "")
-        #the webp encoder takes BGRA input,
-        #so we have to swap the colours in the output to match:
-        if noalpha_format=="RGB":
-            out_format = "BGR"
-        else:
-            out_format = "RGB"
-        if out_format in rgb_formats:
-            #we can use 3 bytes per pixel output:
-            config.output.colorspace = MODE_RGB
-        elif rgb_format in ("RGBX", "RGBA"):
-            out_format = "RGBX"
-        else:
-            out_format = "BGRX"
-    cdef size_t size = stride * config.input.height
-    #allocate the buffer:
-    cdef uint8_t *buf = <uint8_t*> memalign(size + stride)      #add one line of padding
-    cdef WebpBufferWrapper b = WebpBufferWrapper(<uintptr_t> buf, size)
-    config.output.u.RGBA.rgba   = buf
-    config.output.u.RGBA.stride = stride
-    config.output.u.RGBA.size   = size
-    config.output.is_external_memory = 1
+    with buffer_context(data) as bc:
+        data_buf = <const uint8_t*> (<uintptr_t> int(bc))
+        data_len = len(bc)
 
-    webp_check(WebPDecode(data, len(data), &config))
+        webp_check(WebPGetFeatures(data_buf, data_len, &config.input))
+        log("webp decompress_to_rgb found features: width=%4i, height=%4i, has_alpha=%-5s, input rgb_format=%s",
+            config.input.width, config.input.height, bool(config.input.has_alpha), rgb_format)
+        # libwebp caps dimensions at 16383 (14-bit bitstream fields), but check anyway
+        # so that the buffer size computed below cannot overflow:
+        check_image_size(config.input.width, config.input.height, "webp image")
+
+        with nogil:
+            config.output.colorspace = colorspace
+            stride = 4 * config.input.width
+            size = <size_t> stride * config.input.height
+            #allocate the buffer:
+            buf = <uint8_t*> memalign(size + stride)      #add one line of padding
+        if buf == NULL:
+            raise MemoryError("failed to allocate %i bytes for the webp image" % (size + stride))
+        with nogil:
+            config.output.u.RGBA.rgba   = buf
+            config.output.u.RGBA.stride = stride
+            config.output.u.RGBA.size   = size
+            config.output.is_external_memory = 1
+
+            ret = WebPDecode(data_buf, data_len, &config)
+    if ret != 0:
+        memfree(<void *> buf)
+        webp_check(ret)
     #we use external memory, so this is not needed:
     #WebPFreeDecBuffer(&config.output)
-
-    return b, config.input.width, config.input.height, stride, has_alpha and config.input.has_alpha, out_format
-
-
-def decompress_yuv(data, has_alpha=False):
-    """
-        This returns a WebpBufferWrapper, you MUST call free() on it
-        once the pixel buffer can be freed.
-    """
-    cdef WebPDecoderConfig config
-    config.options.use_threads = 1
-    WebPInitDecoderConfig(&config)
-    webp_check(WebPGetFeatures(data, len(data), &config.input))
-    log("webp decompress_yuv found features: width=%4i, height=%4i, has_alpha=%-5s", config.input.width, config.input.height, bool(config.input.has_alpha))
-
-    config.output.colorspace = MODE_YUV
-    cdef int alpha = has_alpha and config.input.has_alpha
-    if alpha:
-        log.warn("Warning: webp YUVA colorspace not supported yet")
-        alpha = 0
-        #config.output.colorspace = MODE_YUVA
-
-    cdef int w = config.input.width
-    cdef int h = config.input.height
-    cdef WebPYUVABuffer *YUVA = &config.output.u.YUVA
-    YUVA.y_stride = roundup(w, 4)
-    YUVA.u_stride = roundup((w+1)//2, 4)
-    YUVA.v_stride = roundup((w+1)//2, 4)
-    if alpha:
-        YUVA.a_stride = w
-    else:
-        YUVA.a_stride = 0
-    cdef size_t y_size = YUVA.y_stride * h
-    cdef size_t u_size = YUVA.u_stride * ((h+1)//2)
-    cdef size_t v_size = YUVA.v_stride * ((h+1)//2)
-    cdef size_t a_size = YUVA.a_stride * h
-    YUVA.y_size = y_size
-    YUVA.u_size = u_size
-    YUVA.v_size = v_size
-    YUVA.a_size = a_size
-    #allocate a buffer big enough for all planes with 1 stride of padding after each:
-    cdef uint8_t *buf = <uint8_t*> memalign(y_size + u_size + v_size + a_size + YUVA.y_stride + YUVA.u_stride + YUVA.v_stride + YUVA.a_stride)
-    YUVA.y = buf
-    YUVA.u = <uint8_t*> (<uintptr_t> buf + y_size + YUVA.y_stride)
-    YUVA.v = <uint8_t*> (<uintptr_t> buf + y_size + YUVA.y_stride + u_size + YUVA.u_stride)
-    if alpha:
-        YUVA.a = <uint8_t*> (<uintptr_t> buf + y_size + YUVA.y_stride + u_size + YUVA.u_stride + v_size + YUVA.v_stride)
-        strides = (YUVA.y_stride, YUVA.u_stride, YUVA.v_stride, YUVA.a_stride)
-    else:
-        YUVA.a = NULL
-        strides = (YUVA.y_stride, YUVA.u_stride, YUVA.v_stride)
-    config.output.is_external_memory = 1
-    log("WebPDecode: image size %ix%i : buffer=%#x, strides=%s",
-        w, h, <uintptr_t> buf, strides)
-    webp_check(WebPDecode(data, len(data), &config))
-    if alpha:
-        planes = (
-            memory_as_pybuffer(<void *> YUVA.y, y_size, True),
-            memory_as_pybuffer(<void *> YUVA.u, u_size, True),
-            memory_as_pybuffer(<void *> YUVA.v, v_size, True),
-            memory_as_pybuffer(<void *> YUVA.a, a_size, True),
-            )
-    else:
-        planes = (
-            memory_as_pybuffer(<void *> YUVA.y, y_size, True),
-            memory_as_pybuffer(<void *> YUVA.u, u_size, True),
-            memory_as_pybuffer(<void *> YUVA.v, v_size, True),
-            )
-    img = YUVImageWrapper(0, 0, w, h, planes, "YUV420P", (3+alpha)*8, strides, 3+alpha, ImageWrapper.PLANAR_3+alpha)
+    may_save_image("webp", data)
+    out_format = rgb_format
+    if len(rgb_format) == 3:    # ie: "RGB", "BGR"
+        out_format = out_format + "X"
+    if not has_alpha or not config.input.has_alpha:
+        out_format = out_format.replace("A", "X")
+    pixels = PyMemoryView_FromMemory(<char *> buf, size, PyBUF_WRITE)
+    img = WebpImageWrapper(
+        0, 0, config.input.width, config.input.height, (pixels,), out_format,
+        len(out_format) * 8, stride,
+    )
     img.cython_buffer = <uintptr_t> buf
     return img
 
 
-class YUVImageWrapper(ImageWrapper):
+class WebpImageWrapper(ImageWrapper):
 
     def _cn(self):
-        return "webp.YUVImageWrapper"
+        return "WebpImageWrapper"
 
-    def free(self):
+    def free(self) -> None:
         cdef uintptr_t buf = self.cython_buffer
         self.cython_buffer = 0
-        log("webp.YUVImageWrapper.free() cython_buffer=%#x", buf)
-        ImageWrapper.free(self)
+        log("WebpImageWrapper.free() cython_buffer=%#x", buf)
+        super().free()
         if buf!=0:
-            free(<void *> buf)
+            memfree(<void *> buf)
 
 
-def selftest(full=False):
-    w, h = 24, 16       #hard coded size of test data
-    for has_alpha, hexdata in ((True, "52494646c001000057454250565038580a000000100000001700000f0000414c504881010000100000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000056503820180000003401009d012a1800100000004c00000f040000fef81f8000"),
-                             (False, "52494646c001000057454250565038580a000000100000001700000f0000414c50488101000010ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000056503820180000003401009d012a1800100000004c00000f040000fef81f8000")):
-        import binascii
-        bdata = binascii.unhexlify(hexdata)
-        b, iw, ih, _, ia, _ = decompress(bdata, has_alpha)
-        assert iw==w and ih==h and ia==has_alpha
-        assert len(b.get_pixels())>0
-        #print("compressed data(%s)=%s" % (has_alpha, binascii.hexlify(r)))
+def decompress_to_yuv(data: SizedBuffer, options: typedict) -> WebpImageWrapper:
+    """
+        This returns a WebpBufferWrapper, you MUST call free() on it
+        once the pixel buffer can be freed.
+    """
+    cdef WebPDecoderConfig config
+    cdef VP8StatusCode ret = 0
+    cdef size_t data_len
+    cdef const uint8_t* data_buf
+    cdef size_t y_size = 0
+    cdef size_t u_size = 0
+    cdef size_t v_size = 0
+    cdef size_t a_size = 0
+    cdef int w = 0
+    cdef int h = 0
+    cdef WebPYUVABuffer *YUVA
+    cdef int has_alpha
+    cdef int alpha = 0
+    cdef uint8_t *buf = NULL
+
+    with buffer_context(data) as bc:
+        data_len = len(bc)
+        data_buf = <const uint8_t*> (<uintptr_t> int(bc))
+        with nogil:
+            config.options.use_threads = 1
+            WebPInitDecoderConfig(&config)
+
+        webp_check(WebPGetFeatures(data_buf, data_len, &config.input))
+        log("webp decompress_to_yuv found features: width=%4i, height=%4i, has_alpha=%-5s", config.input.width, config.input.height, bool(config.input.has_alpha))
+
+        config.output.colorspace = MODE_YUV
+        has_alpha = options.boolget("has_alpha", False)
+        alpha = int(has_alpha and config.input.has_alpha)
+        if alpha:
+            log.warn("Warning: webp YUVA colorspace not supported yet")
+            alpha = 0
+        #config.output.colorspace = MODE_YUVA
+
+        w = config.input.width
+        h = config.input.height
+        # bound the dimensions before the plane sizes are computed from them:
+        check_image_size(w, h, "webp image")
+        YUVA = &config.output.u.YUVA
+        YUVA.y_stride = roundup(w, ALIGN)
+        YUVA.u_stride = roundup((w+1)//2, ALIGN)
+        YUVA.v_stride = roundup((w+1)//2, ALIGN)
+        YUVA.a_stride = YUVA.y_stride if alpha else 0
+        y_size = YUVA.y_stride * h
+        u_size = YUVA.u_stride * ((h + 1) // 2)
+        v_size = YUVA.v_stride * ((h + 1) // 2)
+        a_size = YUVA.a_stride * h
+        YUVA.y_size = y_size
+        YUVA.u_size = u_size
+        YUVA.v_size = v_size
+        YUVA.a_size = a_size
+        # allocate a buffer big enough for all planes with 1 stride of padding after each:
+        buf = <uint8_t*> memalign(y_size + u_size + v_size + a_size + YUVA.y_stride + YUVA.u_stride + YUVA.v_stride + YUVA.a_stride)
+        if buf == NULL:
+            raise MemoryError("failed to allocate the buffer for a %ix%i webp image" % (w, h))
+        YUVA.y = buf
+        YUVA.u = <uint8_t*> (<uintptr_t> buf + y_size + YUVA.y_stride)
+        YUVA.v = <uint8_t*> (<uintptr_t> buf + y_size + YUVA.y_stride + u_size + YUVA.u_stride)
+        if alpha:
+            YUVA.a = <uint8_t*> (<uintptr_t> buf + y_size + YUVA.y_stride + u_size + YUVA.u_stride + v_size + YUVA.v_stride)
+        else:
+            YUVA.a = NULL
+        config.output.is_external_memory = 1
+        log("WebPDecode: image size %ix%i : buffer=%#x", w, h, <uintptr_t> buf)
+        with nogil:
+            ret = WebPDecode(data_buf, data_len, &config)
+    if ret != 0:
+        memfree(<void *> buf)
+        webp_check(ret)
+    if alpha:
+        strides = (YUVA.y_stride, YUVA.u_stride, YUVA.v_stride, YUVA.a_stride)
+        planes = (
+            PyMemoryView_FromMemory(<char *> YUVA.y, y_size, PyBUF_WRITE),
+            PyMemoryView_FromMemory(<char *> YUVA.u, u_size, PyBUF_WRITE),
+            PyMemoryView_FromMemory(<char *> YUVA.v, v_size, PyBUF_WRITE),
+            PyMemoryView_FromMemory(<char *> YUVA.a, a_size, PyBUF_WRITE),
+        )
+    else:
+        strides = (YUVA.y_stride, YUVA.u_stride, YUVA.v_stride)
+        planes = (
+            PyMemoryView_FromMemory(<char *> YUVA.y, y_size, PyBUF_WRITE),
+            PyMemoryView_FromMemory(<char *> YUVA.u, u_size, PyBUF_WRITE),
+            PyMemoryView_FromMemory(<char *> YUVA.v, v_size, PyBUF_WRITE),
+        )
+    if SHOW_PLANE_RANGES:
+        for i in range(3):
+            # YUV420P
+            ydiv = xdiv = 2 if i > 1 else 1
+            show_plane_range("YUV"[i], planes[i], w // xdiv, strides[i], h // ydiv)
+
+    img = WebpImageWrapper(0, 0, w, h, planes, "YUV420P", (3+alpha)*8, strides, 3+alpha, ImageWrapper.PLANAR_3+alpha)
+    # libwebp's YUV decode API only exposes fixed YUV420/YUVA output and does not carry
+    # a full-range flag or range metadata, so treat decoded WebP YUV as studio-range.
+    img.set_full_range(False)
+    img.cython_buffer = <uintptr_t> buf
+    return img
+
+
+def selftest(full=False) -> None:
+    from xpra.codecs.checks import TEST_PICTURES   # pylint: disable=import-outside-toplevel
+    for size, samples in TEST_PICTURES["webp"].items():
+        w, h = size
+        for bdata, options in samples:
+            alpha = typedict(options).boolget("has_alpha")
+            img = decompress_to_rgb(bdata, typedict(options))
+            iw = img.get_width()
+            ih = img.get_height()
+            pf = img.get_pixel_format()
+            got_alpha = pf.find("A") >= 0
+            assert iw==w and ih==h, f"expected {w}x{h} but got {iw}x{ih}"
+            if not alpha:
+                assert not got_alpha, f"expected {alpha=}, got {pf}"
+            assert len(img.get_plane(0))>0
+            img.free()
+
+            img = decompress_to_yuv(bdata, typedict())
+            assert img.get_width()==w and img.get_height()==h and (img.get_pixel_format() == "YUV420P")
+            assert len(img.get_plane(0))>0
+            img.free()
+            #print("compressed data(%s)=%s" % (has_alpha, binascii.hexlify(r)))

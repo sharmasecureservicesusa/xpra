@@ -1,0 +1,50 @@
+# This file is part of Xpra.
+# Copyright (C) 2010 Antoine Martin <antoine@xpra.org>
+# Xpra is released under the terms of the GNU GPL v2, or, at your option, any
+# later version. See the file COPYING for details.
+
+from typing import Any
+
+from xpra.server.subsystem.stub import StubSubsystem
+from xpra.net.constants import ConnectionMessage
+from xpra.net.protocol.socket_handler import SocketProtocol
+from xpra.net.common import Packet, FULL_INFO
+from xpra.util.objects import typedict
+from xpra.util.version import XPRA_VERSION, vparts
+from xpra.net.packet_type import HELLO
+
+
+class VersionServer(StubSubsystem):
+    """
+    Servers that expose version data via hello requests.
+    """
+    __slots__ = ()
+    PREFIX = "version"
+
+    def __init__(self, server):
+        super().__init__(server)
+        self.server.hello_request_handlers["version"] = self._handle_hello_request_version
+
+    def get_caps(self, source) -> dict[str, Any]:
+        caps = {
+            VersionServer.PREFIX: vparts(XPRA_VERSION, FULL_INFO + 1),
+        }
+        if source is None or "versions" in source.wants:
+            caps |= self.server.get_minimal_server_info()
+        return caps
+
+    def get_info(self, proto) -> dict[str, Any]:
+        return {
+            VersionServer.PREFIX: vparts(XPRA_VERSION, FULL_INFO + 1),
+        }
+
+    def _handle_hello_request_version(self, proto, caps: typedict) -> bool:
+        self.send_version_info(proto, True)
+        return True
+
+    def send_version_info(self, proto: SocketProtocol, full: bool = False) -> None:
+        from xpra.util.version import XPRA_VERSION, version_str
+        version = version_str() if (full and FULL_INFO) else XPRA_VERSION.split(".", 1)[0]
+        self.server.send_hello_request_reply(proto, Packet(HELLO, {"version": version}))
+        if not proto.hello_request_served:
+            self.timeout_add(5 * 1000, self.network.send_disconnect, proto, ConnectionMessage.DONE, "version sent")

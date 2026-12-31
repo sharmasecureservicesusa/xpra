@@ -1,0 +1,2 @@
+deb [signed-by=/usr/share/keyrings/xpra.gpg] https://xpra.org/ bullseye main
+deb [signed-by=/usr/share/keyrings/xpra.gpg] https://xpra.org/beta/ bullseye main

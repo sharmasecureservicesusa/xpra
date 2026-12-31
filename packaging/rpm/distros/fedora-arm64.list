@@ -1,0 +1,38 @@
+# Fedora arm64
+
+# default python3:
+fake-cuda
+xorg-x11-drv-dummy
+gstreamer1-plugin-timestamp
+
+
+# default python:
+python3-cython
+python3-pyu2f
+python3-wheel
+python3-fido2
+python3-uinput
+python3-pylsqpack
+python3-aioquic
+xpra
+python3-torch
+python3-torch-vision
+
+
+PYTHON3=python3.12
+python3-setuptools
+python3-cython
+python3-pillow
+python3-pyu2f
+python3-wheel
+python3-pip
+python3-fido2
+python3-uinput
+python3-cffi
+python3-cryptography
+python3-pylsqpack
+python3-aioquic
+python3-pyyaml
+python3-cairo
+pygobject3
+xpra

@@ -1,41 +1,34 @@
 # This file is part of Xpra.
 # Copyright (C) 2008 Nathaniel Smith <njs@pobox.com>
-# Copyright (C) 2017-2018 Antoine Martin <antoine@xpra.org>
+# Copyright (C) 2017 Antoine Martin <antoine@xpra.org>
 # Xpra is released under the terms of the GNU GPL v2, or, at your option, any
 # later version. See the file COPYING for details.
 
 # Special guard to work around Fedora/RH's pygtk2 silliness
 # see http://partiwm.org/ticket/34 for details
 
-#cython: language_level=3
+from time import sleep, monotonic
 
-from time import sleep
-from xpra.os_util import bytestostr
-from xpra.monotonic_time cimport monotonic_time  #pylint: disable=syntax-error
-
-cdef extern from "X11/Xlib.h":
-    ctypedef struct Display:
-        pass
-    Display * XOpenDisplay(char * name)
-    int XCloseDisplay(Display * xdisplay)
+from xpra.x11.bindings.xlib cimport Display, XOpenDisplay, XCloseDisplay
 
 
-# timeout is in seconds
-def wait_for_x_server(display_name, int timeout):
+# timeout is in seconds; zero makes a single connection attempt
+def wait_for_x_server(display_name: str = "", int timeout = 10) -> None:
     cdef Display * d
-    cdef char* name
-    if display_name is not None:
-        name = display_name
-    else:
-        name = NULL
-    t = 100
-    cdef double start = monotonic_time()
-    while (monotonic_time() - start) < timeout:
+    cdef char* name = NULL
+    if display_name:
+        bstr = display_name.encode("latin1")
+        name = bstr
+    # start with short delays, then back off up to one second:
+    t = 10
+    cdef double start = monotonic()
+    while True:
         d = XOpenDisplay(name)
         if d is not NULL:
             XCloseDisplay(d)
             return
-        if t>0:
-            sleep(t/1000)
-            t = t//2
-    raise RuntimeError("could not connect to X server on display '%s' after %i seconds" % (bytestostr(display_name), timeout))
+        if (monotonic() - start) >= timeout:
+            break
+        sleep(t/1000)
+        t = min(t*2, 1000)
+    raise RuntimeError(f"could not connect to X server on display {display_name!r} after {timeout} seconds")

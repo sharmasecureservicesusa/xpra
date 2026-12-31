@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 # This file is part of Xpra.
-# Copyright (C) 2014-2019 Antoine Martin <antoine@xpra.org>
+# Copyright (C) 2014 Antoine Martin <antoine@xpra.org>
 # Xpra is released under the terms of the GNU GPL v2, or, at your option, any
 # later version. See the file COPYING for details.
 
 import unittest
 
 try:
-    from xpra.rectangle import rectangle        #@UnresolvedImport
+    from xpra.util.rectangle import rectangle
 
     R1 = rectangle(0, 0, 20, 20)
     R2 = rectangle(0, 0, 20, 20)
@@ -19,6 +19,8 @@ except ImportError:
     rectangle, R1, R2, R3, R4, R5 = None, None, None, None, None, None
 
 
+# noinspection PyCallingNonCallable
+@unittest.skipUnless(rectangle, "rectangle module was not built")
 class TestRegion(unittest.TestCase):
 
     def test_eq(self):
@@ -47,7 +49,7 @@ class TestRegion(unittest.TestCase):
         assert not R1.contains_rect(R4)
         assert not R1.contains_rect(R5)
 
-    def test_substract(self):
+    def test_subtract(self):
         #  ##########          ##########
         #  #        #          ##########
         #  #        #          ##########
@@ -60,7 +62,7 @@ class TestRegion(unittest.TestCase):
         #  ##########                                          ##########
         r = rectangle(0, 0, 100, 100)
         sub = rectangle(40, 40, 20, 20)
-        l = r.substract_rect(sub)
+        l = r.subtract_rect(sub)
         assert len(l)==4
         #verify total area has not changed:
         total = r.width*r.height
@@ -86,7 +88,7 @@ class TestRegion(unittest.TestCase):
         #                    ##########
         r = rectangle(0, 0, 100, 100)
         sub = rectangle(50, 50, 100, 100)
-        l = r.substract_rect(sub)
+        l = r.subtract_rect(sub)
         assert len(l)==2
         assert rectangle(0, 0, 100, 50) in l
         assert rectangle(0, 50, 50, 50) in l
@@ -94,11 +96,8 @@ class TestRegion(unittest.TestCase):
 
 
 def main():
-    #skip test if import failed (ie: not a server build)
-    if rectangle is not None:
-        unittest.main()
-    else:
-        print("no rectangle class, test skipped")
+    unittest.main()
+
 
 if __name__ == '__main__':
     main()

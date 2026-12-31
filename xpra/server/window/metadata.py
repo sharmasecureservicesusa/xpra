@@ -1,155 +1,121 @@
-# -*- coding: utf-8 -*-
 # This file is part of Xpra.
-# Copyright (C) 2010-2018 Antoine Martin <antoine@xpra.org>
+# Copyright (C) 2010 Antoine Martin <antoine@xpra.org>
 # Copyright (C) 2008 Nathaniel Smith <njs@pobox.com>
 # Xpra is released under the terms of the GNU GPL v2, or, at your option, any
 # later version. See the file COPYING for details.
 
 import os
+from typing import Any
 
-from xpra.util import WORKSPACE_UNSET, get_util_logger
+from xpra.util.io import get_util_logger
+from xpra.util.colourspace import SRGB
+from xpra.constants import WORKSPACE_UNSET
 
 SKIP_METADATA = os.environ.get("XPRA_SKIP_METADATA", "").split(",")
 
 
-def make_window_metadata(window, propname, get_transient_for=None, get_window_id=None, skip_defaults=False) -> dict:
+def make_window_metadata(window, propname: str, skip_defaults=False) -> dict[str, Any]:
     try:
-        return do_make_window_metadata(window, propname, get_transient_for, get_window_id, skip_defaults)
+        return _make_window_metadata(window, propname, skip_defaults)
     except (ValueError, TypeError) as e:
         log = get_util_logger()
-        log("make_window_metadata%s",
-            (window, propname, get_transient_for, get_window_id, skip_defaults), exc_info=True)
+        log("make_window_metadata%s", (window, propname, skip_defaults), exc_info=True)
         log.error("Error: failed to make window metadata")
         log.error(" for attribute '%s' of window %s", propname, window)
         log.error(" with value '%s':", getattr(window, propname, None))
-        log.error(" %s", e)
+        log.estr(e)
         return {}
 
 
-def do_make_window_metadata(window, propname, get_transient_for=None, get_window_id=None, skip_defaults=False) -> dict:
+DEFAULT_VALUES: dict[str, int | str | bool | tuple | dict] = {
+    "title": "",
+    "icon-title": "",
+    "locale": "",
+    "command": "",
+    "content-types": (),
+    "pid": 0,
+    "ppid": 0,
+    "wm-pid": 0,
+    "app-id": "",
+    "workspace": WORKSPACE_UNSET,
+    "bypass-compositor": 0,
+    "depth": 24,
+    # the colourspace this window's pixels are in:
+    # only window models that can tell them apart declare this property
+    # (ie: individually tagged wayland surfaces),
+    # for everything else the client falls back to the session colourspace
+    "colourspace": SRGB.to_dict(),
+    "opacity": -1,
+    "quality": -1,
+    "speed": -1,
+    "encoding": "",
+    "decorations": -1,
+    "role": "",
+    "client-machine": "",
+    "window-type": "",
+    "hwnd": 0,
+    "xid": 0,
+    "iconic": False,
+    "fullscreen": False,
+    "maximized": False,
+    "above": False,
+    "below": False,
+    "shaded": False,
+    "sticky": False,
+    "skip-taskbar": False,
+    "skip-pager": False,
+    "modal": False,
+    "focused": False,
+    "attention-requested": False,
+    "has-alpha": False,
+    "override-redirect": False,
+    "tray": False,
+    "shadow": False,
+    "desktop": False,
+    "set-initial-position": False,
+    "frame-has-alpha": False,
+    "frame-scaled": False,
+    "image-area": (),
+    "allowed-actions": (),
+    "protocols": (),
+    "state": (),
+    "fullscreen-monitors": (),
+    "opaque-region": (),
+    "class-instance": ("", ""),
+    "requested-position": (),
+    "relative-position": (),
+    "children": (),
+    "frame": (),
+    "shape": {},
+    "size-constraints": {},
+    "strut": {},
+    "actions": (),
+}
+
+
+def _make_window_metadata(window, propname: str, skip_defaults=False) -> dict[str, Any]:
     if propname in SKIP_METADATA:
         return {}
-    #note: some of the properties handled here aren't exported to the clients,
-    #but we do expose them via xpra info
+
+    # note: some of the properties handled here aren't exported to the clients,
+    # but we do expose them via xpra info
+
     def raw():
         return window.get_property(propname)
-    if propname in ("title", "icon-title", "command", "content-type"):
+
+    if propname in DEFAULT_VALUES:
         v = raw()
         if v is None:
-            if skip_defaults:
-                return {}
-            return {propname: ""}
-        return {propname: v.encode("utf-8")}
-    if propname in ("pid", "workspace", "bypass-compositor", "depth", "opacity", "quality", "speed"):
-        v = raw()
-        assert v is not None, "%s is None!" % propname
-        default_value = {
-            "pid"               : 0,
-            "workspace"         : WORKSPACE_UNSET,
-            "bypass-compositor" : 0,
-            "depth"             : 24,
-            "opacity"           : 100,
-            }.get(propname, -1)
-        if (v<0 or v==default_value) and skip_defaults:
-            #unset or default value,
-            #so don't bother sending anything:
+            # ie: "frame" before the window has one,
+            # packets must not contain `None` values:
+            v = DEFAULT_VALUES[propname]
+        if skip_defaults and v == DEFAULT_VALUES[propname]:
             return {}
-        return {propname : v}
-    if propname == "size-hints":
-        #just to confuse things, this is renamed
-        #and we have to filter out ratios as floats (already exported as pairs anyway)
-        v = dict(raw())
-        return {"size-constraints": v}
-    if propname == "strut":
-        strut = raw()
-        if not strut:
-            strut = {}
-        else:
-            strut = strut.todict()
-        if not strut and skip_defaults:
+        return {propname: v}
+    if propname in ("group-leader", "transient-for", "parent"):
+        ref_window = raw()
+        if not ref_window:
             return {}
-        return {"strut": strut}
-    if propname == "class-instance":
-        c_i = raw()
-        if c_i is None:
-            return {}
-        return {"class-instance": [x.encode("utf-8") for x in c_i]}
-    if propname == "client-machine":
-        client_machine = raw()
-        if client_machine is None:
-            import socket
-            client_machine = socket.gethostname()
-            if client_machine is None:
-                return {}
-        return {"client-machine": client_machine.encode("utf-8")}
-    if propname == "transient-for":
-        wid = None
-        if get_transient_for:
-            wid = get_transient_for(window)
-        if wid:
-            return {"transient-for" : wid}
-        return {}
-    if propname in ("window-type", "shape", "children"):
-        v = raw()
-        if not v and skip_defaults:
-            return {}
-        #always send unchanged:
-        return {propname : raw()}
-    if propname=="decorations":
-        #-1 means unset, don't send it
-        v = raw()
-        if v<0:
-            return {}
-        return {propname : v}
-    if propname in ("iconic", "fullscreen", "maximized",
-                      "above", "below",
-                      "shaded", "sticky",
-                      "skip-taskbar", "skip-pager",
-                      "modal", "focused",
-                      ):
-        v = raw()
-        if v is False and skip_defaults:
-            #we can skip those when the window is first created,
-            #but not afterwards when those attributes are toggled
-            return {}
-        #always send these when requested
-        return {propname : bool(raw())}
-    if propname in ("has-alpha", "override-redirect", "tray", "shadow", "set-initial-position"):
-        v = raw()
-        if v is False and skip_defaults:
-            #save space: all these properties are assumed false if unspecified
-            return {}
-        return {propname : v}
-    if propname in ("role", "fullscreen-monitors"):
-        v = raw()
-        if v is None or v=="":
-            return {}
-        return {propname : v}
-    if propname == "xid":
-        return {"xid" : hex(raw() or 0)}
-    if propname == "group-leader":
-        gl = raw()
-        if not gl or not get_window_id:
-            return  {}
-        xid, gdkwin = gl
-        p = {}
-        if xid:
-            p["group-leader-xid"] = xid
-        if gdkwin and get_window_id:
-            glwid = get_window_id(gdkwin)
-            if glwid:
-                p["group-leader-wid"] = glwid
+        p: dict[str, Any] = {propname: ref_window}
         return p
-    #the properties below are not actually exported to the client (yet?)
-    #it was just easier to handle them here
-    #(convert to a type that can be encoded for xpra info):
-    if propname in ("state", "protocols"):
-        return {"state" : tuple(raw() or [])}
-    if propname == "allowed-actions":
-        return {"allowed-actions" : tuple(raw())}
-    if propname == "frame":
-        frame = raw()
-        if not frame:
-            return {}
-        return {"frame" : tuple(frame)}
-    raise Exception("unhandled property name: %s" % propname)
+    raise ValueError(f"unhandled property name: {propname}")

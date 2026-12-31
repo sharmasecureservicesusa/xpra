@@ -1,102 +1,72 @@
 #!/usr/bin/env python3
 
 # This file is part of Xpra.
-# Copyright (C) 2011-2013 Antoine Martin <antoine@xpra.org>
+# Copyright (C) 2011 Antoine Martin <antoine@xpra.org>
 # Xpra is released under the terms of the GNU GPL v2, or, at your option, any
 # later version. See the file COPYING for details.
 
-#pylint: disable=bare-except
+# pylint: disable=bare-except
 
 import datetime
-import subprocess
+from shutil import which
+from subprocess import Popen, PIPE, STDOUT, run
+from typing import Any
+from collections.abc import Sequence
 import socket
 import platform
 import os.path
-import re
 import sys
 
 
-def bytestostr(x):
-    if isinstance(x, bytes):
-        return x.decode("latin1")
-    return str(x)
+SRC_INFO_FILE = "xpra/src_info.py"
+BUILD_INFO_FILE = "xpra/build_info.py"
 
 
-def update_properties(props, filename):
+def update_properties(props: "dict[str, Any]", filename: str) -> None:
     eprops = get_properties(filename)
-    for key,value in props.items():
-        set_prop(eprops, key, value)
+    eprops.update(props)
     save_properties(eprops, filename)
 
-def save_properties(props, filename):
+
+def save_properties(props: "dict[str, Any]", filename: str) -> None:
     if os.path.exists(filename):
         try:
             os.unlink(filename)
         except OSError:
-            print("WARNING: failed to delete %s" % filename)
-    def u(v):
-        try:
-            v = v.decode()
-        except:
-            v = str(v)
-        try:
-            return v.encode("utf-8")
-        except:
-            return v
-    with open(filename, mode='wb') as f:
-        def w(v):
-            f.write(u(v))
-        for name in sorted(props.keys()):
-            value = props[name]
-            s = bytestostr(value).replace("'", "\\'")
-            w(name)
-            w("=")
-            quote_it = not isinstance(value, (bool, tuple, int))
-            if quote_it:
-                w("'")
-            w(s)
-            if quote_it:
-                w("'")
-            w("\n")
-    print("updated %s with:" % filename)
-    for k in sorted(props.keys()):
-        print("* %s = %s" % (str(k).ljust(20), bytestostr(props[k])))
+            print(f"WARNING: failed to delete {filename!r}")
+    print(f"# updated {filename!r} with:")
+    with open(filename, mode="w") as f:
+        for k in sorted(props.keys()):
+            v = props[k]
+            pair = f"{k} = {v!r}"
+            f.write(f"{pair}\n")
+            print(pair)
 
-def get_properties(filename):
+
+def get_properties(filename: str) -> "dict[str, Any]":
     props = dict()
-    if os.path.exists(filename):
-        with open(filename, "rb") as f:
-            for line in f:
-                try:
-                    s = line.decode("utf-8")
-                except UnicodeDecodeError:
-                    #str cannot be decoded!
-                    s = str(line)
-                s = s.strip()
-                if not s:
-                    continue
-                if s[0] in ('!', '#'):
-                    continue
-                parts = s.split("=", 1)
-                if len(parts)<2:
-                    print("missing equal sign: %s" % s)
-                    continue
-                name = parts[0]
-                value = parts[1]
-                if not value:
-                    continue
-                if value[0]!="'" or value[-1]!="'":
-                    continue
-                props[name]= value[1:-1]
+    if not os.path.exists(filename):
+        return props
+
+    from importlib.util import spec_from_file_location, module_from_spec
+    spec = spec_from_file_location("xpra", filename)
+    module = module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    for attr in dir(module):
+        if attr.startswith("_"):
+            continue
+        props[attr] = getattr(module, attr)
     return props
 
 
-def get_machineinfo():
+def get_machineinfo() -> str:
     if platform.uname()[4]:
         return platform.uname()[4]
     return "unknown"
 
-def get_cpuinfo():
+
+def get_cpuinfo() -> str:
     if platform.uname()[5]:
         return platform.uname()[5]
     if os.path.exists("/proc/cpuinfo"):
@@ -106,21 +76,23 @@ def get_cpuinfo():
                     return line.split(": ")[1].replace("\n", "").replace("\r", "")
     return "unknown"
 
-def get_status_output(*args, **kwargs):
-    kwargs["stdout"] = subprocess.PIPE
-    kwargs["stderr"] = subprocess.STDOUT
+
+def get_status_output(*args, **kwargs) -> "tuple[int, bytes, bytes]":
+    kwargs["stdout"] = PIPE
+    kwargs["stderr"] = STDOUT
     try:
-        p = subprocess.Popen(*args, **kwargs)
+        p = Popen(*args, **kwargs)
     except Exception as e:
         print("error running %s,%s: %s" % (args, kwargs, e))
-        return -1, "", ""
+        return -1, b"", b""
     stdout, stderr = p.communicate()
     return p.returncode, stdout, stderr
 
-def get_output_lines(cmd, valid_exit_code=0):
+
+def get_output_lines(cmd, valid_exit_code=0) -> "Sequence[str]":
     try:
         returncode, stdout, stderr = get_status_output(cmd, shell=True)
-        if returncode!=valid_exit_code:
+        if returncode != valid_exit_code:
             print("'%s' failed with return code %s" % (cmd, returncode))
             print("stderr: %s" % stderr)
             return ()
@@ -131,171 +103,243 @@ def get_output_lines(cmd, valid_exit_code=0):
         return out.splitlines()
     except Exception as e:
         print("error running '%s': %s" % (cmd, e))
-    return  ()
+    return ()
 
-def get_first_line_output(cmd, valid_exit_code=0):
-    lines = get_output_lines(cmd, valid_exit_code)
-    if lines:
+
+def get_first_line_output(cmd, valid_exit_code=0) -> str:
+    if lines := get_output_lines(cmd, valid_exit_code):
         return lines[0]
-    return  ""
+    return ""
 
-def get_nvcc_version():
-    for p in ("/usr/local/cuda/bin", "/opt/cuda/bin", ""):
-        nvcc = os.path.join(p, "nvcc")
-        if p=="" or os.path.exists(nvcc):
-            cmd = "%s --version" % (nvcc)
-            lines = get_output_lines(cmd)
-            if lines:
+
+def get_nvcc_version() -> str:
+    if sys.platform == "darwin":
+        return ""
+    for nvcc in ("/usr/local/cuda/bin/nvcc", "/opt/cuda/bin/nvcc", which("nvcc")):
+        if nvcc and os.path.exists(nvcc):
+            cmd = f"{nvcc} --version"
+            if lines := get_output_lines(cmd):
                 vline = lines[-1]
                 vpos = vline.rfind(", V")
                 if vpos>0:
                     return vline[vpos+3:]
-    return None
+    return ""
 
-def get_compiler_version():
+
+def get_compiler_version() -> str:
     cc_version = "%s --version" % os.environ.get("CC", "gcc")
-    if sys.platform=="darwin":
+    if sys.platform == "darwin":
         lines = get_output_lines(cc_version)
         for line in lines:
             if line.startswith("Apple"):
                 return line
-        return None
+        return ""
     return get_first_line_output(cc_version)
 
-def get_linker_version():
-    if sys.platform=="darwin":
+
+def get_linker_version() -> str:
+    if sys.platform == "darwin":
         ld_version = "%s -v" % os.environ.get("LD", "ld")
         lines = get_output_lines(ld_version)
         for line in lines:
             if line.find("using: ")>0:
                 return line.split("using: ", 1)[1]
-        return None
+        return ""
     ld_version = "%s --version" % os.environ.get("LD", "ld")
     return get_first_line_output(ld_version)
 
 
-def set_prop(props, key, value):
-    if value is None:
-        return
-    if value!="unknown" or props.get(key) is None:
-        props[key] = value
-
-def get_platform_name():
-    #better version info than standard python platform:
+def get_platform_name() -> str:
+    # better version info than standard python platform:
     if sys.platform.startswith("sun"):
-        #couldn't find a better way to distinguish opensolaris from solaris...
-        with open("/etc/release") as f:
+        # couldn't find a better way to distinguish opensolaris from solaris...
+        with open("/etc/release", "r", encoding="latin1") as f:
             data = f.read()
         if data and str(data).lower().find("opensolaris"):
             return "OpenSolaris"
         return "Solaris"
-    if sys.platform.find("darwin")>=0:
+    if sys.platform == "darwin":
         try:
-            #ie: Mac OS X 10.5.8
-            return "Mac OS X %s" % platform.mac_ver()[0]
-        except:
-            return "Mac OS X"
+            # ie: MacOS 10.14.6
+            return "MacOS %s" % platform.mac_ver()[0]
+        except (AttributeError, TypeError, IndexError):
+            return "MacOS"
     if sys.platform.find("openbsd")>=0:
         return "OpenBSD"
     if sys.platform.startswith("win"):
         try:
-            o = subprocess.Popen('systeminfo', stdout=subprocess.PIPE).communicate()[0]
-            try:
-                o = str(o, "latin-1")  # Python 3+
-            except:
-                pass
-            return re.search(r"OS Name:\s*(.*)", o).group(1).strip()
-        except:
+            out = run(
+                [
+                    "powershell",
+                    "-NoProfile",
+                    "-Command",
+                    "$OutputEncoding = [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding; (Get-CimInstance Win32_OperatingSystem).Caption | Out-String",
+                ],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+            ).stdout.strip()
+            return out
+        except OSError:
             pass
         return "Microsoft Windows"
-    if sys.platform.find("bsd")>=0:
+    if sys.platform.find("bsd") >= 0:
         return "BSD"
     try:
-        from xpra.os_util import get_linux_distribution
+        from xpra.util.system import get_linux_distribution
         ld = get_linux_distribution()
-        if ld:
-            return "Linux %s" % (" ".join(ld))
-    except:
+        if ldvalid := tuple(x for x in ld if x not in ("", "unknown", "n/a")):
+            return "Linux %s" % (" ".join(ldvalid))
+    except Exception:
         pass
     return sys.platform
 
 
-BUILD_INFO_FILE = "./xpra/build_info.py"
-def record_build_info():
-    global BUILD_INFO_FILE
-    props = get_properties(BUILD_INFO_FILE)
-    source_epoch = os.environ.get("SOURCE_DATE_EPOCH")
-    if source_epoch:
-        #reproducible builds:
-        build_time = datetime.datetime.utcfromtimestamp(int(source_epoch))
+def jhbuild(*args: str) -> str:
+    gtk_osx_build = os.path.expanduser("~/gtk-osx-build")
+    cwd = gtk_osx_build if os.path.exists(gtk_osx_build) else os.getcwd()
+    full_cmd = ["jhbuild"] + list(args)
+    # we may be running from within a `jhbuild shell`, which sets `PYTHONNOUSERSITE`,
+    # and that prevents the `jhbuild` wrapper from loading `pipenv` from the user site:
+    env = dict(os.environ)
+    env.pop("PYTHONNOUSERSITE", None)
+    returncode, out, _ = get_status_output(full_cmd, cwd=cwd, env=env)
+    if returncode != 0:
+        print("%s failed and returned %s" % (" ".join(full_cmd), returncode))
+        return ""
+    return out.decode()
+
+
+def get_build_props() -> "dict[str, Any]":
+    props = {}
+    if source_epoch := os.environ.get("SOURCE_DATE_EPOCH", ""):
+        # reproducible builds:
+        build_time = datetime.datetime.fromtimestamp(int(source_epoch), tz=datetime.timezone.utc)
         build_date = build_time.date()
     else:
-        #win32, macos and older build environments:
+        # win32, macos and older build environments:
         build_time = datetime.datetime.now()
         build_date = datetime.date.today()
-        #also record username and hostname:
+        # also record username and hostname:
         try:
             import getpass
-            set_prop(props, "BUILT_BY", getpass.getuser())
-        except:
-            set_prop(props, "BUILT_BY", os.environ.get("USER"))
-        set_prop(props, "BUILT_ON", socket.gethostname())
-    set_prop(props, "BUILD_DATE", build_date.isoformat())
-    set_prop(props, "BUILD_TIME", build_time.strftime("%H:%M"))
-    set_prop(props, "BUILD_MACHINE", get_machineinfo())
-    set_prop(props, "BUILD_CPU", get_cpuinfo())
-    set_prop(props, "BUILD_BIT", platform.architecture()[0])
-    set_prop(props, "BUILD_OS", get_platform_name())
+            props["user"] = getpass.getuser()
+        except OSError:
+            props["user"] = os.environ.get("USER", "")
+        props["on"] = socket.gethostname()
+
+    props.update({
+        "date": build_date.isoformat(),
+        "time": build_time.strftime("%H:%M"),
+        "machine": get_machineinfo(),
+        "cpu": get_cpuinfo(),
+        "bit": platform.architecture()[0],
+        "os": get_platform_name(),
+        "type": os.environ.get("BUILD_TYPE", ""),
+    })
     try:
         from Cython import __version__ as cython_version
-    except:
+    except ImportError:
         cython_version = "unknown"
-    set_prop(props, "PYTHON_VERSION", ".".join(str(x) for x in sys.version_info[:3]))
-    set_prop(props, "CYTHON_VERSION", cython_version)
-    set_prop(props, "COMPILER_VERSION", get_compiler_version())
-    set_prop(props, "NVCC_VERSION", get_nvcc_version())
-    set_prop(props, "LINKER_VERSION", get_linker_version())
-    set_prop(props, "RELEASE_BUILD", not bool(os.environ.get("BETA", "")))
-    #record pkg-config versions:
+    props.update({
+        "python": ".".join(str(x) for x in sys.version_info[:3]),
+        "cython": cython_version,
+        "compiler": get_compiler_version(),
+        "nvcc": get_nvcc_version(),
+        "linker": get_linker_version(),
+    })
+    return props
+
+
+def get_libs() -> "dict[str, Any]":
+    # record pkg-config versions:
     PKG_CONFIG = os.environ.get("PKG_CONFIG", "pkg-config")
-    for pkg in ("libc",
-                "vpx", "x264", "x265", "webp", "yuv", "nvenc", "nvfbc",
-                "avcodec", "avutil", "swscale",
-                "nvenc",
-                "x11", "xrandr", "xtst", "xfixes", "xkbfile", "xcomposite", "xdamage", "xext",
-                "gobject-introspection-1.0",
-                "gtk+-3.0", "py3cairo", "pygobject-3.0", "gtk+-x11-3.0",
-                "python3",
-                ):
-        #fugly magic for turning the package atom into a legal variable name:
-        pkg_name = pkg.lstrip("lib").replace("+", "").replace("-", "_")
-        if pkg_name.split("_")[-1].rstrip("0123456789.")=="":
-            pkg_name = "_".join(pkg_name.split("_")[:-1])
-        cmd = [PKG_CONFIG, "--modversion", pkg]
-        returncode, out, _ = get_status_output(cmd)
-        if returncode==0:
-            set_prop(props, "lib_"+pkg_name, out.decode().replace("\n", "").replace("\r", ""))
+    libs: dict[str, Any] = {}
+    if os.name == "nt":
+        returncode, out, _ = get_status_output(["pacman", "-Q"])
+        if returncode == 0:
+            for line in out.decode().splitlines():
+                parts = line.split(" ")
+                if len(parts) != 2:
+                    continue
+                pkg_name, version = parts
+                libs[pkg_name] = version
+    elif sys.platform == "darwin":
+        out = jhbuild("list", "-a", "-r")
+        for line in out.splitlines():
+            parts = line.split(" ")
+            if len(parts) != 2:
+                continue
+            pkg_name, version = parts
+            if pkg_name == "Modules":
+                continue
+            libs[pkg_name] = version.lstrip("(").rstrip(")")
+    else:
+        for pkg in (
+            "libc",
+            "vpx", "x264", "webp", "yuv", "nvenc", "nvfbc",
+            "nvenc",
+            "x11", "xrandr", "xtst", "xfixes", "xkbfile", "xcomposite", "xdamage", "xext",
+            "gobject-introspection-1.0",
+            "gtk+-3.0", "py3cairo", "pygobject-3.0", "gtk+-x11-3.0",
+            "python3",
+        ):
+            # fugly magic for turning the package atom into a legal variable name:
+            cmd = [PKG_CONFIG, "--modversion", pkg]
+            returncode, out, _ = get_status_output(cmd)
+            if returncode == 0:
+                libs[pkg] = out.decode().replace("\n", "").replace("\r", "")
+    return libs
+
+
+def get_python_libs() -> "dict[str, Any]":
+    # we could potentially limit this data collection to win32 and macos?
+    # use the metadata of the interpreter running the build,
+    # `pip` may not be installed for it or may belong to a different one:
+    from importlib.metadata import distributions
+    python_libs: dict[str, Any] = {}
+    for dist in distributions():
+        # broken metadata may be missing these keys, `[]` will raise `KeyError` in future versions:
+        name = dist.metadata.get("Name")
+        version = dist.metadata.get("Version")
+        if name and version:
+            # the first one found on `sys.path` is the one that gets imported:
+            python_libs.setdefault(name, version)
+    return dict(sorted(python_libs.items(), key=lambda item: item[0].lower()))
+
+
+def record_build_info() -> None:
+    props = get_properties(BUILD_INFO_FILE)
+    props.update({
+        "build": get_build_props(),
+    })
+    if os.environ.get("RECORD_LIBS", "1") == "1":
+        props.update({
+            "libs": get_libs(),
+            "python_libs": get_python_libs(),
+        })
     save_properties(props, BUILD_INFO_FILE)
 
 
 def get_vcs_props():
     props = {
-                "REVISION" : "unknown",
-                "LOCAL_MODIFICATIONS" : "unknown"
-            }
+        "REVISION": "unknown",
+        "LOCAL_MODIFICATIONS": 0,
+        "BRANCH": "unknown",
+        "COMMIT": "unknown"
+    }
     branch = None
     for cmd in (
         r"git branch --show-current",
-        #when in detached state, the one above does not work, but this one does:
+        # when in detached state, the one above does not work, but this one does:
         r"git branch --remote --verbose --no-abbrev --contains | sed -rne 's/^[^\/]*\/([^\ ]+).*$/\1/p'",
-        #if all else fails:
+        # if all else fails:
         r"git branch | grep '* '",
     ):
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, shell=True)
+        proc = Popen(cmd, stdout=PIPE, stderr=PIPE, shell=True)
         out, _ = proc.communicate()
-        if proc.returncode==0:
-            branch_out = out.decode("utf-8").splitlines()
-            if branch_out:
+        if proc.returncode == 0:
+            if branch_out := out.decode("utf-8").splitlines():
                 branch = branch_out[0]
                 if branch.startswith("* "):
                     branch = branch[2:]
@@ -305,23 +349,28 @@ def get_vcs_props():
     else:
         props["BRANCH"] = branch
 
-    #use the number of changes since the last tag:
-    proc = subprocess.Popen("git describe --long --always --tags", stdout=subprocess.PIPE, stderr=subprocess.PIPE, shell=True)
+    # use the number of changes since the last tag:
+    proc = Popen("git describe --long --always --tags", stdout=PIPE, stderr=PIPE, shell=True)
     out, _ = proc.communicate()
-    if proc.returncode!=0:
+    if proc.returncode != 0:
         print("'git describe --long --always --tags' failed with return code %s" % proc.returncode)
-        return  props
+        return props
     if not out:
         print("could not get version information")
-        return  props
+        return props
     out = out.decode('utf-8').splitlines()[0]
-    #ie: out=v4.0.6-58-g6e6614571
+    # ie: out=v4.0.6-58-g6e6614571
     parts = out.split("-")
-    if len(parts)<3:
+    if len(parts) == 1:
+        commit = parts[0]
+        print("could not get revision number - no tags?")
+        rev_str = "0"
+    elif len(parts) == 3:
+        rev_str = parts[1]
+        commit = parts[2]
+    else:
         print("could not parse version information from string: %s" % out)
-        return  props
-    rev_str = parts[1]
-    commit = parts[2]
+        return props
     props["COMMIT"] = commit
     try:
         rev = int(rev_str)
@@ -329,24 +378,23 @@ def get_vcs_props():
         print("could not parse revision counter from string: %s (original version string: %s)" % (rev_str, out))
         return props
 
-    if branch=="master":
-        #fake a sequential revision number that continues where svn left off,
-        #by counting the commits and adding a magic value (5014)
-        proc = subprocess.Popen("git rev-list --count HEAD --first-parent",
-                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, shell=True)
+    if branch == "master":
+        # fake a sequential revision number that continues where svn left off,
+        # by counting the commits and adding a magic value (5014)
+        proc = Popen("git rev-list --count HEAD --first-parent", stdout=PIPE, stderr=PIPE, shell=True)
         out, _ = proc.communicate()
-        if proc.returncode!=0:
+        if proc.returncode != 0:
             print("failed to get commit count using 'git rev-list --count HEAD'")
             sys.exit(1)
         rev = int(out.decode("utf-8").splitlines()[0]) + 5014
     props["REVISION"] = rev
-    #find number of local files modified:
+    # find number of local files modified:
     changes = 0
-    proc = subprocess.Popen("git status", stdout=subprocess.PIPE, stderr=subprocess.PIPE, shell=True)
+    proc = Popen("git status", stdout=PIPE, stderr=PIPE, shell=True)
     (out, _) = proc.communicate()
-    if proc.poll()!=0:
+    if proc.poll() != 0:
         print("could not get status of local files")
-        return  props
+        return props
 
     lines = out.decode('utf-8').splitlines()
     for line in lines:
@@ -356,22 +404,37 @@ def get_vcs_props():
     props["LOCAL_MODIFICATIONS"] = changes
     return props
 
-SRC_INFO_FILE = "./xpra/src_info.py"
-def record_src_info():
+
+def record_src_info() -> None:
     update_properties(get_vcs_props(), SRC_INFO_FILE)
 
-def has_src_info():
-    return os.path.exists(SRC_INFO_FILE) and os.path.isfile(SRC_INFO_FILE)
 
-def has_build_info():
-    return os.path.exists(BUILD_INFO_FILE) and os.path.isfile(BUILD_INFO_FILE)
+def check_file(filename: str) -> bool:
+    return os.path.exists(filename) and os.path.isfile(filename) and os.stat(filename).st_size > 0
 
 
 def main(args):
-    if not has_src_info() or "src" in args:
+    if not check_file(SRC_INFO_FILE) or "src" in args:
         record_src_info()
-    if not has_build_info() or "build" in args:
+    # asking for "src" without "build" means source information only:
+    # source archives must not carry - or leak - the details of the system they were created on,
+    # `setup.py build` records this information again when building from the archive
+    if "build" in args or (not check_file(BUILD_INFO_FILE) and "src" not in args):
         record_build_info()
+    if "revision" in args:
+        props = get_vcs_props()
+        try:
+            mods = int(props.get("LOCAL_MODIFICATIONS"))
+        except ValueError:
+            mods = 0
+        commit = props.get("COMMIT")
+        print("%s r%s%s%s" % (
+            props.get("BRANCH"),
+            props.get("REVISION"),
+            "M" if mods>0 else "",
+            " (%s)" % commit if commit else "",
+        )
+        )
 
 
 if __name__ == "__main__":

@@ -1,8 +1,7 @@
 # CUDA kernels
 
-This folder contains the CUDA kernels used by xpra's nvenc encoder
-to handle colourspace conversion.
+This folder contains the CUDA kernels used by xpra's nvidia codecs
+to handle colourspace conversion on the GPU.
 
-If this folder does not contain the *.fatbin kernel files,
-then this build did not include nvenc or the kernels
-and you will not be able to use the nvenc encoder.
+The "RGB to YUV" conversions use the `JPEG conversion` constants from:
+[ITU-R_BT.601_conversion](https://en.wikipedia.org/wiki/YCbCr#ITU-R_BT.601_conversion)

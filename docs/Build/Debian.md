@@ -1,30 +1,63 @@
-# ![Debian](https://xpra.org/icons/debian.png)   ![Ubuntu](https://xpra.org/icons/ubuntu.png) Building DEB packages
+# ![Ubuntu](../images/icons/ubuntu.png) Building DEB packages
 
-The debian packaging files can be found here: [packaging/debian](../../packaging/debian).
+The debian packaging files can be found here: [packaging/debian](https://github.com/Xpra-org/xpra/blob/master/packaging/debian).
 
 Debian and Ubuntu also ships xpra packages, though their _stable_ versions are completely out of date, broken and unsupported, [they should not be used](https://github.com/Xpra-org/xpra/wiki/Distribution-Packages).
 
-For general information, see [building](./README.md).
+For general information, see [building](README.md).
 
-## Build and runtime requirements
+<div class="docs-section-heading" markdown="1">
+
+## Build requirements
+
+</div>
+
+The easiest way to install the build dependencies
+is using the `dev-env` build subcommand which will honour setup arguments. ie:
 ```shell
-apt-get install libx11-dev libxtst-dev libxcomposite-dev libxdamage-dev \
+./setup.py dev-env --minimal --with-openh264
+```
+_(available in xpra v6.1 onwards)_
+
+
+Alternatively, you can install these sets yourself:
+<details markdown="1">
+  <summary>Common dependencies</summary>
+
+To be able to run xpra, you are likely to need:
+```shell
+apt-get install xvfb python3-cairo python3-gi-cairo \
+    python3-opengl python3-pil
+```
+</details>
+<details markdown="1">
+  <summary>X11</summary>
+
+```shell
+apt-get install libx11-dev libxtst-dev libxcomposite-dev libxdamage-dev libxres-dev \
                 libxkbfile-dev \
-                python-all-dev \
+                python3-dev \
                 pandoc \
-                libsystemd-dev
+                libsystemd-dev \
+                liblz4-dev
 ```
-GTK3 for the server and GUI client:
-```shell
-apt-get install libgtk-3-dev python3-dev python3-cairo-dev python-gi-dev cython3
-```
-Also install some X11 utilities if not installed already:
+
+These X11 utilities are usually required at runtime:
 ```shell
 apt-get install xauth x11-xkb-utils
 ```
+</details>
+<details markdown="1">
+  <summary>GTK3</summary>
+
+GTK3 toolkit for the server and GUI client:
+```shell
+apt-get install libgtk-3-dev python3-dev python3-cairo-dev python-gi-dev cython3
+```
+</details>
 
 ### Optional:
-<details>
+<details markdown="1">
   <summary>Extra codecs</summary>
 
 See [picture codecs](../Usage/Encodings.md)
@@ -40,13 +73,9 @@ for using [NVENC](../Usage/NVENC.md)
 ```shell
 apt-get install libnvidia-encode1 python3-numpy
 ```
-ffmpeg based video codecs
-```shell
-apt-get install libavformat-dev libavcodec-dev libswscale-dev
-```
 </details>
 
-<details>
+<details markdown="1">
   <summary>HTML5 client</summary>
 
 for more details, see [html5 client](https://github.com/Xpra-org/xpra-html5)
@@ -55,7 +84,7 @@ apt-get install uglifyjs brotli libjs-jquery libjs-jquery-ui gnome-backgrounds
 ```
 </details>
 
-<details>
+<details markdown="1">
   <summary>Client OpenGL acceleration</summary>
 
 [OpenGL](../Usage/Client-OpenGL.md)
@@ -64,26 +93,26 @@ apt-get install python3-opengl
 ```
 </details>
 
-<details>
+<details markdown="1">
   <summary>Network layer</summary>
 
 For more details, see [network](../Network/README.md).
 ```shell
-apt-get install python3-rencode python3-lz4 python3-dbus python3-cryptography \
-                python3-netifaces python3-yaml python3-lzo
+apt-get install python3-dbus python3-cryptography \
+                python3-netifaces python3-yaml
 ```
 [SSH](../Network/SSH.md):
 ```shell
-apt-get install openssh-client sshpass python3-paramiko
+apt-get install openssh-client sshpass python3-asyncssh python3-paramiko
 ```
 </details>
 
-<details>
+<details markdown="1">
   <summary>misc extras</summary>
 
 python libraries:
 ```shell
-apt-get install python3-setproctitle python3-xdg python3-pyinotify python3-opencv
+apt-get install python3-setproctitle python3-xdg
 ```
 X11:
 ```shell
@@ -91,7 +120,7 @@ apt-get install libpam-dev quilt xserver-xorg-dev xutils-dev xserver-xorg-video-
 ```
 </details>
 
-<details>
+<details markdown="1">
   <summary>authentication modules</summary>
 
 For more details, see [authentication](../Usage/Authentication.md).
@@ -100,7 +129,7 @@ apt-get install python3-kerberos python3-gssapi
 ```
 </details>
 
-<details>
+<details markdown="1">
   <summary>audio forwarding</summary>
 
 See [audio](../Features/Audio.md) support and codecs
@@ -111,7 +140,7 @@ apt-get install gstreamer1.0-pulseaudio gstreamer1.0-alsa \
 ```
 </details>
 
-<details>
+<details markdown="1">
   <summary>printer forwarding</summary>
 
 See [printing](../Features/Printing.md)
@@ -120,7 +149,26 @@ apt-get install cups-filters cups-common cups-pdf python3-cups
 ```
 </details>
 
+<div class="docs-section-heading" markdown="1">
+
+## Local Installation
+
+</div>
+
+Please make sure to remove any packages before installing from source.
+```shell
+./setup.py install --prefix=/usr --install-layout=deb
+# the executable scripts may have been mangled, so overwrite them:
+cp fs/bin/* /bin/
+```
+You may also need to `export SETUPTOOLS_USE_DISTUTILS=stdlib`
+
+<div class="docs-section-heading" markdown="1">
+
 ## DEB Packaging
+
+</div>
+
 Install the packaging tools
 ```shell
 apt-get install devscripts build-essential lintian debhelper pandoc
@@ -128,9 +176,13 @@ apt-get install devscripts build-essential lintian debhelper pandoc
 
 Build DEBs
 ```shell
+./setup.py package
+```
+
+Or manually:
+```shell
 git clone https://github.com/Xpra-org/xpra
 cd xpra
-ln -sf ./packaging/debian .
 debuild -us -uc -b
 ```
 This builds fresh packages from git master.

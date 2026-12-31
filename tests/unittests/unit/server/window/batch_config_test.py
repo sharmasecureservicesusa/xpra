@@ -6,17 +6,19 @@
 
 import os
 import unittest
+from time import monotonic
 
 from unit.test_util import silence_warn
-from xpra.os_util import OSEnvContext, monotonic_time
-from xpra.server.window.batch_config import DamageBatchConfig, ival, log
+from xpra.util.env import OSEnvContext
+from xpra.server.window import batch_config
+from xpra.server.window.batch_config import DamageBatchConfig, ival
 
 
 class TestBatchConfig(unittest.TestCase):
 
     def test_ival(self):
         with OSEnvContext():
-            with silence_warn(log):
+            with silence_warn(batch_config):
                 for k in ("XYZ", "WHATEVER"):
                     os.environ.pop("XPRA_BATCH_%s" % k, None)
                     assert ival(k, 20, 0, 100)==20
@@ -30,7 +32,7 @@ class TestBatchConfig(unittest.TestCase):
                     assert ival(k, 0, 20, 100)==20
 
     def test_batch_config(self):
-        now = monotonic_time()
+        now = monotonic()
         bc = DamageBatchConfig()
         bc.delay_per_megapixel = 100
         bc.last_event = now
@@ -50,9 +52,32 @@ class TestBatchConfig(unittest.TestCase):
         bc.locked = True
         assert bc.get_info().get("delay")==bc.delay
 
+    def test_batch_tuning_info(self):
+        bc = DamageBatchConfig()
+        self.assertEqual(bc.get_info()["coverage"], "unknown")
+        self.assertEqual(bc.get_info()["effective-min-delay"], "unknown")
+        for covered, status, minimum in ((True, "covered", 100), (False, "uncovered", 40), (None, "unknown", 0)):
+            with self.subTest(covered=covered):
+                bc.covered = covered
+                bc.effective_min_delay = minimum
+                info = bc.get_info()
+                self.assertEqual(info["coverage"], status)
+                self.assertEqual(info["effective-min-delay"], minimum)
+                self.assertEqual(info["min-delay"], bc.min_delay)
+        bc.locked = True
+        bc.delay = 250
+        self.assertEqual(bc.get_info()["effective-min-delay"], 250)
+        bc.locked = False
+        self.assertEqual(bc.get_info()["effective-min-delay"], 0)
+        bc.covered = True
+        clone = bc.clone()
+        self.assertEqual(clone.get_info()["coverage"], "unknown")
+        self.assertEqual(clone.get_info()["effective-min-delay"], "unknown")
+
 
 def main():
     unittest.main()
+
 
 if __name__ == '__main__':
     main()

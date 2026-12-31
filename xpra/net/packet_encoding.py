@@ -1,97 +1,193 @@
 #!/usr/bin/env python3
 # This file is part of Xpra.
-# Copyright (C) 2011-2020 Antoine Martin <antoine@xpra.org>
-# Copyright (C) 2008, 2009, 2010 Nathaniel Smith <njs@pobox.com>
+# Copyright (C) 2011 Antoine Martin <antoine@xpra.org>
+# Copyright (C) 2008 Nathaniel Smith <njs@pobox.com>
 # Xpra is released under the terms of the GNU GPL v2, or, at your option, any
 # later version. See the file COPYING for details.
 
-from collections import namedtuple
+# pylint: disable=import-outside-toplevel
+
+from typing import Any
+from collections.abc import Callable, Iterable, Sequence
+from dataclasses import dataclass
 
 from xpra.log import Logger
-from xpra.net.header import FLAGS_RENCODE, FLAGS_YAML, FLAGS_BENCODE, FLAGS_NOHEADER
-from xpra.util import envbool
+from xpra.common import SizedBuffer
+from xpra.net.protocol.header import FLAGS_RENCODE, FLAGS_RENCODEPLUS, FLAGS_YAML, FLAGS_NOHEADER, pack_header
+from xpra.util.str_fn import strtobytes, memoryview_to_bytes
+from xpra.util.env import envbool
 
-#all the encoders we know about, in best compatibility order:
-ALL_ENCODERS = ("rencode", "bencode", "yaml", "none")
-#order for performance:
-PERFORMANCE_ORDER = ("rencode", "bencode", "yaml")
+# all the encoders we know about:
+ALL_ENCODERS: Sequence[str] = ("rencodeplus", "rencode", "bencode", "yaml", "none")
 
-Encoding = namedtuple("Encoding", ["name", "flag", "version", "encode", "decode"])
+VALID_ENCODERS: Sequence[str] = ("rencodeplus", "yaml", "none")
+# the encoders we may have, in the best compatibility order
+TRY_ENCODERS: Sequence[str] = ("rencodeplus", "yaml", "none")
+# order for performance:
+PERFORMANCE_ORDER: Sequence[str] = ("rencodeplus", "yaml", )
 
-ENCODERS = {}
-
-
-def init_rencode():
-    from rencode import dumps, loads, __version__
-    def do_rencode(v):
-        return dumps(v), FLAGS_RENCODE
-    return Encoding("rencode", FLAGS_RENCODE, __version__, do_rencode, loads)
-
-def init_bencode():
-    from xpra.net.bencode import bencode, bdecode, __version__
-    def do_bencode(v):
-        return bencode(v), FLAGS_BENCODE
-    def do_bdecode(data):
-        packet, l = bdecode(data)
-        assert len(data)==l, "expected %i bytes, but got %i" % (l, len(data))
-        return packet
-    return Encoding("bencode", FLAGS_BENCODE, __version__, do_bencode, do_bdecode)
-
-def init_yaml():
-    #json messes with strings and unicode (makes it unusable for us)
-    from yaml import dump, safe_load, __version__
-    def yaml_dump(v):
-        return dump(v).encode("latin1"), FLAGS_YAML
-    return Encoding("yaml", FLAGS_YAML, __version__, yaml_dump, safe_load)
-
-def init_none():
-    def encode(data):
-        #just send data as a string for clients that don't understand xpra packet format:
-        import codecs
-        def b(x):
-            if isinstance(x, bytes):
-                return x
-            return codecs.latin_1_encode(x)[0]
-        return b(": ".join(str(x) for x in data)+"\n"), FLAGS_NOHEADER
-    return Encoding("none", FLAGS_NOHEADER, 0, encode, None)
+# `rencodeplus` refuses the numbers that use 64 characters or more.
+# The other decoders must do the same, because the values that we receive from one client
+# may be sent to others which are using `rencodeplus`, ie: `xpra info`
+MAX_INT = 10 ** 63 - 1
+MIN_INT = 1 - 10 ** 62
 
 
-def init_all():
-    for x in list(ALL_ENCODERS)+["none"]:
-        if not envbool("XPRA_%s" % (x.upper()), True):
+@dataclass
+class PacketEncoder:
+    name: str
+    flag: int
+    version: str
+    encode: Callable[[Any], tuple[SizedBuffer, int]]
+    decode: Callable[[SizedBuffer], Any]
+
+
+ENCODERS: dict[str, PacketEncoder] = {}
+
+
+def init_rencodeplus() -> PacketEncoder:
+    from xpra.net.rencodeplus import rencodeplus  # type: ignore[attr-defined]
+    rencodeplus_dumps = rencodeplus.dumps
+
+    def do_rencodeplus(value) -> tuple[SizedBuffer, int]:
+        return rencodeplus_dumps(value), FLAGS_RENCODEPLUS
+
+    return PacketEncoder("rencodeplus", FLAGS_RENCODEPLUS, rencodeplus.__version__, do_rencodeplus, rencodeplus.loads)
+
+
+def init_yaml() -> PacketEncoder:
+    import yaml
+    from xpra.net.protocol.check import MAX_PACKET_NESTING, MAX_PACKET_NODES
+
+    class LimitedSafeLoader(yaml.SafeLoader):
+        """SafeLoader with packet-level composition budgets."""
+
+        def __init__(self, stream):
+            super().__init__(stream)
+            self.packet_depth = 0
+            self.packet_nodes = 0
+
+        def compose_node(self, parent, index):
+            if self.packet_depth >= MAX_PACKET_NESTING:
+                raise yaml.YAMLError(f"packet nesting exceeds {MAX_PACKET_NESTING} levels")
+            self.packet_nodes += 1
+            if self.packet_nodes > MAX_PACKET_NODES:
+                raise yaml.YAMLError(f"packet contains more than {MAX_PACKET_NODES} values")
+            self.packet_depth += 1
+            try:
+                return super().compose_node(parent, index)
+            finally:
+                self.packet_depth -= 1
+
+        def construct_packet_int(self, node) -> int:
+            value = self.construct_yaml_int(node)
+            if not MIN_INT <= value <= MAX_INT:
+                raise yaml.YAMLError("packet integer is too large")
+            return value
+
+        def construct_packet_str(self, node) -> str:
+            value = self.construct_yaml_str(node)
+            try:
+                value.encode("utf-8")
+            except UnicodeEncodeError:
+                raise yaml.YAMLError("packet string cannot be encoded using utf-8") from None
+            return value
+
+    LimitedSafeLoader.add_constructor("tag:yaml.org,2002:int", LimitedSafeLoader.construct_packet_int)
+    LimitedSafeLoader.add_constructor("tag:yaml.org,2002:str", LimitedSafeLoader.construct_packet_str)
+
+    def represent_tuple(dumper, value):
+        return dumper.represent_list(value)
+
+    yaml.add_representer(tuple, represent_tuple)
+
+    def yaml_encode(value) -> tuple[SizedBuffer, int]:
+        return yaml.dump(value).encode("utf-8"), FLAGS_YAML
+
+    def yaml_decode(value) -> Any:
+        return yaml.load(value.decode("utf-8"), Loader=LimitedSafeLoader)
+
+    return PacketEncoder("yaml", FLAGS_YAML, yaml.__version__, yaml_encode, yaml_decode)
+
+
+def b(value) -> bytes:
+    if isinstance(value, Iterable) and not isinstance(value, (str, bytes, memoryview, bytearray)):
+        return b" ".join(b(item) for item in value)
+    return memoryview_to_bytes(value)
+
+
+def none_encode(value) -> tuple[bytes, int]:
+    # just send data as a byte string for clients that don't understand xpra packet format:
+    bdata = b(value) + b"\n"
+    return bdata, FLAGS_NOHEADER
+
+
+def none_decode(data: SizedBuffer) -> SizedBuffer:
+    return data
+
+
+def init_none() -> PacketEncoder:
+    return PacketEncoder("none", FLAGS_NOHEADER, "0", none_encode, none_decode)
+
+
+INIT_FUNCTIONS: dict[str, Callable[[], PacketEncoder]] = {
+    "rencodeplus": init_rencodeplus,
+    "yaml": init_yaml,
+    "none": init_none,
+}
+
+
+def init_encoders(*names: str) -> None:
+    for x in names:
+        if x not in TRY_ENCODERS:
+            logger = Logger("network", "protocol")
+            logger.warn("Warning: invalid encoder '%s'", x)
             continue
-        fn = globals().get("init_%s" % x)
+        if not envbool("XPRA_" + x.upper(), True):
+            continue
+        fn = INIT_FUNCTIONS[x]
         try:
+            assert callable(fn)
             e = fn()
             assert e
             ENCODERS[x] = e
-        except (ImportError, AttributeError):
+        except (ImportError, AttributeError, AssertionError):
             logger = Logger("network", "protocol")
             logger.debug("no %s", x, exc_info=True)
-init_all()
 
 
-def get_packet_encoding_caps() -> dict:
-    caps = {}
-    for name in ALL_ENCODERS:
+def init_all() -> None:
+    init_encoders(*(list(TRY_ENCODERS) + ["none"]))
+
+
+def get_packet_encoding_caps(full_info: int = 1) -> dict[str, Any]:
+    caps: dict[str, Any] = {}
+    for name in TRY_ENCODERS:
         d = caps.setdefault(name, {})
         e = ENCODERS.get(name)
         d[""] = e is not None
         if e is None:
             continue
-        d["version"] = e.version
+        if full_info > 1 and e.version:
+            d["version"] = e.version
     return caps
 
-def get_enabled_encoders(order=ALL_ENCODERS):
+
+def get_enabled_encoders(order: Iterable[str] = TRY_ENCODERS) -> Sequence[str]:
     return tuple(x for x in order if x in ENCODERS)
 
 
-def get_encoder(e):
-    assert e in ALL_ENCODERS, "invalid encoder name: %s" % e
-    assert e in ENCODERS, "%s is not available" % e
+def get_encoder(e) -> Callable:
+    if e not in VALID_ENCODERS:
+        raise ValueError(f"invalid encoder name {e!r}")
+    if e not in ENCODERS:
+        raise ValueError(f"{e!r} is not available")
     return ENCODERS[e].encode
 
-def get_packet_encoding_type(protocol_flags) -> str:
+
+def get_packet_encoding_type(protocol_flags: int) -> str:
+    if protocol_flags & FLAGS_RENCODEPLUS:
+        return "rencodeplus"
     if protocol_flags & FLAGS_RENCODE:
         return "rencode"
     if protocol_flags & FLAGS_YAML:
@@ -99,42 +195,46 @@ def get_packet_encoding_type(protocol_flags) -> str:
     return "bencode"
 
 
-def sanity_checks():
-    if "rencode" not in ENCODERS:
-        log = Logger("network", "protocol")
-        log.warn("Warning: 'rencode' packet encoder not found")
-        log.warn(" the other packet encoders are much slower")
+def encoders_from_header_flags(protocol_flags: int) -> tuple[str, ...]:
+    """
+    The packet encoders that the protocol flags of a packet header show the peer is using.
+    """
+    flags = {
+        "rencodeplus": FLAGS_RENCODEPLUS,
+        "rencode": FLAGS_RENCODE,
+        "yaml": FLAGS_YAML,
+    }
+    return tuple(name for name, flag in flags.items() if protocol_flags & flag)
 
 
 class InvalidPacketEncodingException(Exception):
     pass
 
 
-def pack_one_packet(packet):
-    from xpra.net.header import pack_header
-    ee = get_enabled_encoders()
-    if ee:
+def pack_one_packet(packet: tuple) -> bytes:
+    if ee := get_enabled_encoders():
         e = get_encoder(ee[0])
         data, flags = e(packet)
-        return pack_header(flags, 0, 0, len(data))+data
-    return str(packet)
+        return pack_header(flags, 0, 0, len(data)) + data
+    return strtobytes(packet)
 
 
-def decode(data, protocol_flags):
+def decode(data, protocol_flags: int):
     if isinstance(data, memoryview):
         data = data.tobytes()
     ptype = get_packet_encoding_type(protocol_flags)
-    e = ENCODERS.get(ptype)
-    if e:
+    if e := ENCODERS.get(ptype):
         return e.decode(data)
-    raise InvalidPacketEncodingException("%s decoder is not available" % ptype)
+    raise InvalidPacketEncodingException(f"{ptype!r} decoder is not available")
 
 
-def main(): # pragma: no cover
-    from xpra.util import print_nested_dict
+def main() -> int:  # pragma: no cover
+    from xpra.util.str_fn import print_nested_dict
     from xpra.platform import program_context
     with program_context("Packet Encoding", "Packet Encoding Info"):
+        init_all()
         print_nested_dict(get_packet_encoding_caps())
+    return 0
 
 
 if __name__ == "__main__":  # pragma: no cover

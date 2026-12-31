@@ -1,5 +1,566 @@
 # Changelog
 
+## [8.0] 2026-11-06
+* 🔧 Platforms, build and packaging:
+  * [require Python 3.12+](https://github.com/Xpra-org/xpra/commit/0cea33dc1636b131b298a91dd54cbf1ee2be7645)
+* 🖧 Network:
+  * [use QUIC datagrams](https://github.com/Xpra-org/xpra/issues/3854):
+    * [for audio](https://github.com/Xpra-org/xpra/issues/4745)
+    * [for video](https://github.com/Xpra-org/xpra/issues/5122)
+  * [QUIC congestion control](https://github.com/Xpra-org/xpra/issues/4202)
+  * [usernames and passwords in connection URIs can be percent-encoded](https://github.com/Xpra-org/xpra/issues/5260) - this may break existing URIs: a `%` followed by two hexadecimal digits must now be written as `%25`
+* 🛡️ Security:
+  * [root proxy session starts no longer read the session user's config as root or launch system daemons](https://github.com/Xpra-org/xpra/commit/7e2005eac357f3770e876002a03cd7f575f07b05)
+  * [authentication errors leave clients waiting until they time out](https://github.com/Xpra-org/xpra/commit/b74e8b7943376736812563144c04a5a62f813e85)
+  * [GPU security and containers](https://github.com/Xpra-org/xpra/issues/5088): [GPU accelerated secure pods](https://github.com/Xpra-org/xpra/blob/master/packaging/containers/podman/GPU.md), [landlock `+gpu`](https://github.com/Xpra-org/xpra/issues/5086), [SELinux domain for the encoder server](https://github.com/Xpra-org/xpra/issues/5087)
+* 🌈 Encodings:
+  * [tune x264 and VP9 motion search after scroll input](https://github.com/Xpra-org/xpra/issues/5118)
+* ✨ Features:
+  * [kill process group](https://github.com/Xpra-org/xpra/issues/5128)
+  * [remove backwards compatibility](https://github.com/Xpra-org/xpra/issues/4496)
+  * [faster default window icon lookups](https://github.com/Xpra-org/xpra/issues/5112), [start menu entries with the same name](https://github.com/Xpra-org/xpra/commit/3487ccba2f88b853e9a2759c147e5b3e934ef8e1)
+
+## [7.0] 2026-10-16
+* 🔧 Platforms, build and packaging:
+  * [new macOS event API](https://github.com/Xpra-org/xpra/issues/2955)
+  * [new macOS screen capture backend](https://github.com/Xpra-org/xpra/issues/1872)
+  * [setup scripts for pycuda](https://github.com/Xpra-org/xpra/issues/2400)
+  * [automatic RPM package scripts](https://github.com/Xpra-org/xpra/issues/4920)
+  * [MS Windows session lock prevented OpenGL acceleration](https://github.com/Xpra-org/xpra/issues/1138)
+  * [MS Windows OpenGL module](https://github.com/Xpra-org/xpra/issues/4954)
+  * [stable, native MS Windows client backend](https://github.com/Xpra-org/xpra/issues/921)
+  * [new kitty terminal rendering backend](https://github.com/Xpra-org/xpra/pull/5012)
+  * [macOS notarization](https://github.com/Xpra-org/xpra/issues/2441)
+  * [podman pods: `xpra-apps`](https://github.com/Xpra-org/xpra/commit/2aeb864c2e1acbbe4296c7782308556190ac9790), [AlmaLinux and RockyLinux](https://github.com/Xpra-org/xpra/commit/f28a411956b91f73788064f783765e4a1a508b65)
+  * [podman 'secure' pod](https://github.com/Xpra-org/xpra/commit/87ca4280d67a4b53f39331cac66f7daa015a37a7), [seccomp and landlock in containers](https://github.com/Xpra-org/xpra/commit/e312555101e68385a768f2fd4d04a08e9421e100)
+  * [openh264 as a private library](https://github.com/Xpra-org/xpra/issues/4626)
+* 🖧 Network:
+  * [zero copy network reception](https://github.com/Xpra-org/xpra/issues/4873)
+  * [optional AsyncSSH client backend](https://github.com/Xpra-org/xpra/commit/fd89a3dc5589ede85884d747b878a52bd41780f1)
+  * [proxy registration](https://github.com/Xpra-org/xpra/issues/2125)
+  * [automatic session proxying](https://github.com/Xpra-org/xpra/issues/4902)
+  * [simplified mDNS for multiple addresses](https://github.com/Xpra-org/xpra/issues/3045)
+  * [use `TCP_INFO` to drive batch delay](https://github.com/Xpra-org/xpra/issues/2421)
+  * [`asyncio` loop exit fix](https://github.com/Xpra-org/xpra/pull/4891)
+  * [longer session connection timeout for ssh sessions](https://github.com/Xpra-org/xpra/issues/4904)
+  * [serialized SSL socket access](https://github.com/Xpra-org/xpra/issues/4919)
+  * [`ProxyJump` support with paramiko ssh backend](https://github.com/Xpra-org/xpra/commit/2167c90e98555d4d62d62924fdb868eba5f96888)
+  * [support remote UNC named-pipe URLs](https://github.com/Xpra-org/xpra/issues/1454)
+  * [much improved RFB support](https://github.com/Xpra-org/xpra/issues/4933)
+  * [prefixed packets](https://github.com/Xpra-org/xpra/issues/4972)
+  * [document current protocol](https://github.com/Xpra-org/xpra/issues/4999)
+  * [protocol versioning](https://github.com/Xpra-org/xpra/issues/5015)
+  * [easier `vsock` connections, endpoints exposed via mDNS](https://github.com/Xpra-org/xpra/issues/4924)
+  * [attach to sessions by name](https://github.com/Xpra-org/xpra/issues/4922)
+  * [`attach-urls` option](https://github.com/Xpra-org/xpra/issues/4951)
+  * [start sessions via ssh to ssh](https://github.com/Xpra-org/xpra/issues/3638)
+  * [paramiko ssh agent forwarding handler](https://github.com/Xpra-org/xpra/issues/4353)
+  * [basic RDP handling](https://github.com/Xpra-org/xpra/issues/4476)
+* 🛡️ Security:
+  * [`seccomp` hardening](https://github.com/Xpra-org/xpra/issues/622)
+  * [`landlock` support](https://github.com/Xpra-org/xpra/issues/4960)
+  * [process level protections: prevent ptrace / core dumps](https://github.com/Xpra-org/xpra/issues/4958)
+  * [honour encodings restrictions in all subsystems](https://github.com/Xpra-org/xpra/issues/4943)
+  * [codec hardening](https://github.com/Xpra-org/xpra/issues/4967)
+  * [http digest authentication](https://github.com/Xpra-org/xpra/issues/4914)
+  * [`scram` authentication](https://github.com/Xpra-org/xpra/issues/1771)
+  * [http origin validation](https://github.com/Xpra-org/xpra/issues/4957)
+  * [rate-limit authentication requests](https://github.com/Xpra-org/xpra/issues/4959)
+  * [mmap tightening](https://github.com/Xpra-org/xpra/issues/4987)
+  * [`OAuth` authentication](https://github.com/Xpra-org/xpra/issues/4915)
+  * [`notify` authentication](https://github.com/Xpra-org/xpra/issues/1799)
+  * [macOS and MS Windows process hardening](https://github.com/Xpra-org/xpra/issues/4962)
+  * [file transfer hardening](https://github.com/Xpra-org/xpra/issues/2990)
+* 🌈 Encodings:
+  * [explicit image wrapper locking](https://github.com/Xpra-org/xpra/issues/5024)
+  * [`zstd` stream compression](https://github.com/Xpra-org/xpra/issues/4946)
+  * [`oneVPL` codecs](https://github.com/Xpra-org/xpra/pull/4886)
+  * [`libde265` encoder](https://github.com/Xpra-org/xpra/issues/4464)
+  * [`libva` encoder](https://github.com/Xpra-org/xpra/issues/4628) [and decoder](https://github.com/Xpra-org/xpra/issues/4907)
+  * [`openjph` codecs](https://github.com/Xpra-org/xpra/issues/4929)
+  * [macOS `VideoToolbox` encoder](https://github.com/Xpra-org/xpra/issues/4908) [and decoder](https://github.com/Xpra-org/xpra/issues/4930)
+  * [MSWindows `MediaFoundation` encoder](https://github.com/Xpra-org/xpra/issues/4916)
+  * [MS Windows `DXGI` screen capture](https://github.com/Xpra-org/xpra/issues/4910)
+  * [`AMF` encoder tuning](https://github.com/Xpra-org/xpra/issues/4520)
+  * [native MS Windows DirectShow webcam backend](https://github.com/Xpra-org/xpra/issues/3336)
+  * [native macOS CoreMedia webcam backend](https://github.com/Xpra-org/xpra/issues/1231)
+  * [`YUV422` support with `vp9`](https://github.com/Xpra-org/xpra/issues/4928)
+  * [tune encoders using window content-type](https://github.com/Xpra-org/xpra/issues/4998)
+  * [colorspace synchronization in video bitstream](https://github.com/Xpra-org/xpra/issues/4926)
+  * [paint YUV420P10](https://github.com/Xpra-org/xpra/issues/4993)
+  * [convert SVG icons to PNG](https://github.com/Xpra-org/xpra/issues/3199)
+  * [remove GStreamer video codecs](https://github.com/Xpra-org/xpra/issues/4936)
+  * [`dav1d` AV1 decoder, including 10-bit](https://github.com/Xpra-org/xpra/issues/4465)
+  * [10-bit support for `aom` and `vp9`](https://github.com/Xpra-org/xpra/issues/909)
+  * [`openh264` threading and quality / speed tuning](https://github.com/Xpra-org/xpra/issues/3734)
+  * [re-enable `scroll` encoding](https://github.com/Xpra-org/xpra/issues/4596)
+  * [match more x264 tunes to content-types](https://github.com/Xpra-org/xpra/issues/2838)
+  * [lossless grayscale `avif`](https://github.com/Xpra-org/xpra/commit/101fe6225985e369b4a139c58b62c1822b4293c9)
+  * [remove opencv webcam backend](https://github.com/Xpra-org/xpra/commit/9d6112fb2e7a436de60cbd53564bec1aa13843d7)
+* NVENC / CUDA:
+  * [arm64 support on MSWindows](https://github.com/Xpra-org/xpra/issues/5040)
+  * [`nvdec` `h264` video decoding](https://github.com/Xpra-org/xpra/issues/3703)
+  * [split colorspace selection from encoder](https://github.com/Xpra-org/xpra/issues/2050)
+  * [suspend + resume handling](https://github.com/Xpra-org/xpra/issues/538)
+  * [remove deprecated presets](https://github.com/Xpra-org/xpra/issues/3873)
+  * [NV12 box scaling filter](https://github.com/Xpra-org/xpra/commit/4d45b52b16d8016fb36119b30fc84967ff929c2f)
+* 📋 Clipboard:
+  * [rate limiting](https://github.com/Xpra-org/xpra/issues/2404)
+  * [send multiple formats per message](https://github.com/Xpra-org/xpra/issues/4228)
+  * [loop detection](https://github.com/Xpra-org/xpra/issues/5014)
+  * [macOS and MS Windows clients `PRIMARY` synchronization](https://github.com/Xpra-org/xpra/issues/2985)
+  * [avoid unnecessary macOS JPEG targets and safely convert transparent clipboard images](https://github.com/snyh/xpra/commit/f03b19c9b745)
+  * [support for URIs on MS Windows](https://github.com/Xpra-org/xpra/issues/4917)
+  * [macOS support for more images, PDF, etc](https://github.com/Xpra-org/xpra/issues/2807)
+  * [WebP, BMP, RTF and structured UTF-8 formats](https://github.com/Xpra-org/xpra/issues/2944)
+  * [`CF_HTML` support on MS Windows](https://github.com/Xpra-org/xpra/issues/4925)
+* 🔊 Audio:
+  * [available signal](https://github.com/Xpra-org/xpra/issues/2325)
+  * [keepalive](https://github.com/Xpra-org/xpra/issues/4913)
+  * [`audio-sink=pipewire`](https://github.com/Xpra-org/xpra/issues/4545)
+  * [sink and device options in system tray, saved](https://github.com/Xpra-org/xpra/issues/2003)
+  * [follow changes to the system audio device on macOS](https://github.com/Xpra-org/xpra/issues/5049)
+  * [use loopback for MS Windows shadow server audio capture](https://github.com/Xpra-org/xpra/issues/1205)
+* *️⃣ Keyboard:
+  * [untranslated keyboard](https://github.com/Xpra-org/xpra/issues/1172)
+  * [keymap handling improvements](https://github.com/Xpra-org/xpra/issues/4963) [and on-demand keysym mapping](https://github.com/Xpra-org/xpra/issues/5057)
+  * [correct MS Windows keyboard layout mapping](https://github.com/Xpra-org/xpra/issues/2561)
+  * [MS Windows native client: keyboard shortcuts](https://github.com/Xpra-org/xpra/commit/74f8442fd422cfc864acec6cdf835089a36b151b), [system menu](https://github.com/Xpra-org/xpra/commit/c5095ec897b7d2e85273e8eb49fc94ef401ae74d), [grabs](https://github.com/Xpra-org/xpra/commit/7b75aec1933f5b0bd79fca748ff839aa265c751f), [dark title bar](https://github.com/Xpra-org/xpra/issues/5062)
+  * [tray menu entries for key combinations intercepted locally](https://github.com/Xpra-org/xpra/issues/4994)
+* Wayland:
+  * [`dmabuf` image wrapper and GPU support for applications](https://github.com/Xpra-org/xpra/issues/4877)
+  * [scaled subsurfaces](https://github.com/Xpra-org/xpra/issues/4878)
+  * [per-window and per-monitor colourspace metadata](https://github.com/Xpra-org/xpra/issues/1155)
+  * [Wayland clients can capture the outputs](https://github.com/Xpra-org/xpra/issues/5066)
+  * [`wlroots` 0.20 support](https://github.com/Xpra-org/xpra/issues/5065)
+  * [proper cursor support](https://github.com/Xpra-org/xpra/commit/b8cb24ddccb272f2b90cb33b4ec8198bb57aa872)
+  * [install the client's keymap](https://github.com/Xpra-org/xpra/commit/ac732233d6867a7cf62217b186e756d6fc92bbf0), [including every client's layout](https://github.com/Xpra-org/xpra/commit/6b79cb2db5a7e89200249c189c20df4360e84cdb)
+  * [expose content types, opaque regions and client PIDs](https://github.com/Xpra-org/xpra/commit/8a3a5f79a3eca5a9f638303ae16466924e1881ae)
+  * [normalized scroll events](https://github.com/Xpra-org/xpra/commit/9d0ec89ab8b53477f29c2dcbed38dcbb95dfc45e)
+  * [popups follow their parent when it is repositioned](https://github.com/Xpra-org/xpra/commit/3522a623f85433d53322ea9af934d43cc7220a66)
+  * [bell forwarding via `xdg-system-bell`](https://github.com/Xpra-org/xpra/commit/0f70919bf9687ffc2a0f19bf959a3d9c2ebb4a4d)
+  * [window shapes](https://github.com/Xpra-org/xpra/commit/0d685538255e1c81699e43cde92a267f81fd124a)
+  * [frame callback pacing](https://github.com/Xpra-org/xpra/commit/32f423fe6cceeaee1cb12e3f5c6361c5453dc9e1), [video encodings for opaque buffers](https://github.com/Xpra-org/xpra/commit/d95058b0916913fe6ae5296fb702f66d833898b0)
+  * [native clipboard support](https://github.com/Xpra-org/xpra/commit/fe34cb1aa4c08d005da1b75cab7f3b11d4be0cb3)
+  * [automatic display assignment](https://github.com/Xpra-org/xpra/commit/4171b93a163fc4256e79f10a78f0a520d2d1c914), [GTK-free Wayland servers](https://github.com/Xpra-org/xpra/commit/9f299e877b476318576aad093cfdb73becd3d3b9)
+  * [`xpra-server-wayland` packages for Ubuntu Resolute and Debian Sid](https://github.com/Xpra-org/xpra/commit/cf7bf967864758ffd6a5a0cb6ba07614a52f326b), [package split](https://github.com/Xpra-org/xpra/pull/5013)
+* ✨ Features:
+  * [`sharing=combine`: give each client its own area of the virtual display](https://github.com/Xpra-org/xpra/issues/1369)
+  * [`sharing=sync`](https://github.com/Xpra-org/xpra/issues/4990) [and focus synchronization](https://github.com/Xpra-org/xpra/issues/4991)
+  * [`expand` server for MS Windows](https://github.com/Xpra-org/xpra/issues/4911)
+  * [virtual monitors for MS Windows shadow servers](https://github.com/Xpra-org/xpra/issues/4909)
+  * [`shadow-device` using parsec virtual displays](https://github.com/Xpra-org/xpra/issues/2756)
+  * [attention request forwarding](https://github.com/Xpra-org/xpra/issues/5041)
+  * [`gsettings` synchronization](https://github.com/Xpra-org/xpra/issues/3683)
+  * [native `pipewire` frame capture](https://github.com/Xpra-org/xpra/issues/4937)
+  * [synchronize window stacking order](https://github.com/Xpra-org/xpra/issues/4992)
+  * [better VNC client support](https://github.com/Xpra-org/xpra/issues/3256) [including rate control](https://github.com/Xpra-org/xpra/issues/1949)
+  * [basic bash shell completion](https://github.com/Xpra-org/xpra/issues/2375)
+  * [localized menus and dialogs](https://github.com/Xpra-org/xpra/issues/4934)
+  * [fully modular subsystems](https://github.com/Xpra-org/xpra/issues/4885), [also for client](https://github.com/Xpra-org/xpra/issues/4948)
+  * [GTK-free shadow servers](https://github.com/Xpra-org/xpra/issues/4654)
+  * [monitor relative coordinates](https://github.com/Xpra-org/xpra/issues/4971)
+  * [per-client readonly sessions](https://github.com/Xpra-org/xpra/issues/3468)
+  * [`dbus=wait`](https://github.com/Xpra-org/xpra/commit/e6966f68f77f4fdc9aad17e6caec4ce9f28c065b) [and `dbus=keep` options](https://github.com/Xpra-org/xpra/commit/e4a13430bc991160b025a5b1bab3cfe590ec3508)
+  * [replace dbus notifications](https://github.com/Xpra-org/xpra/commit/c19c1b0adb58602144a73a8c33f7b11aa3126a17)
+  * [`mmap` option accepts a list of paths](https://github.com/Xpra-org/xpra/commit/7d20d91d6aa0cce7dbaf3bef4d2b6793c18736c5)
+  * [`_GTK_WORKAREAS`](https://github.com/Xpra-org/xpra/issues/2957)
+  * [full size cursors on MS Windows](https://github.com/Xpra-org/xpra/issues/3104)
+  * [macOS shadow cursor](https://github.com/Xpra-org/xpra/commit/7555b606bd701a451932a6fe617959cbb67f76f7), [RFB cursor](https://github.com/Xpra-org/xpra/commit/c289c7d0c62d6afd5471c3b6b6ce53c84df7136b)
+* Fixes:
+  * [avoid repeated pointer position updates when the pointer is unchanged](https://github.com/snyh/xpra/commit/9796f5f672c7)
+  * [prevent stale focus and mapped state after server-requested minimization](https://github.com/snyh/xpra/commit/c70414f3fbc9)
+  * [ordered `conf.d` files](https://github.com/Xpra-org/xpra/issues/5032)
+  * [do not map new windows whilst the MS Windows client session is locked](https://github.com/Xpra-org/xpra/issues/1138)
+  * [macOS global menu no longer causes sticky refresh issues](https://github.com/Xpra-org/xpra/issues/4978)
+* Testing:
+  * [client-server "loopback" tests](https://github.com/Xpra-org/xpra/issues/2357)
+  * [improved test coverage](https://github.com/Xpra-org/xpra/issues/2873)
+  * [codec benchmarks](https://github.com/Xpra-org/xpra/issues/2046) [and signal-to-noise tests](https://github.com/Xpra-org/xpra/issues/3818)
+  * [container smoke tests](https://github.com/Xpra-org/xpra/issues/4383)
+  * [client pixel and window integration tests](https://github.com/Xpra-org/xpra/issues/5016)
+  * [Wayland client integration tests](https://github.com/Xpra-org/xpra/commit/a81ee40f90702986efe9ea78433def097e78f1e0)
+  * [stricter type annotations](https://github.com/Xpra-org/xpra/issues/4977)
+
+## [6.5] 2026-05-06
+* 🔧 Platforms, build and packaging:
+  * [use `wasapi2` on MS Windows](https://github.com/Xpra-org/xpra/issues/4735)
+  * [support for Linux Mint in install scripts](https://github.com/Xpra-org/xpra/issues/4727)
+  * [fix cursor scaling on MS Windows](https://github.com/Xpra-org/xpra/pull/4857)
+  * [macOS notarization preparation](https://github.com/Xpra-org/xpra/issues/2441)
+  * [PoC native MS Windows client backend](https://github.com/Xpra-org/xpra/issues/921)
+  * [add `printing` build option on MS Windows](https://github.com/Xpra-org/xpra/pull/4809)
+  * [`ArchLinux` setup support](https://github.com/Xpra-org/xpra/pull/4737/)
+  * [remove `libspng` codecs](https://github.com/Xpra-org/xpra/issues/4791)
+* 🖧 Network:
+  * [re-enable `ssl-protocol=TLS_CLIENT` by default](https://github.com/Xpra-org/xpra/issues/4660)
+  * [per authentication module options](https://github.com/Xpra-org/xpra/issues/3791)
+  * [re-connect fails for seamless remote ssh start](https://github.com/Xpra-org/xpra/pull/4738)
+  * [http error pages overrides](https://github.com/Xpra-org/xpra/issues/4732)
+  * [expose http headers to authentication modules](https://github.com/Xpra-org/xpra/issues/4755)
+  * [client support for WebTransport connections](https://github.com/Xpra-org/xpra/issues/4306)
+  * [handle X11 buffered reads without timers](https://github.com/Xpra-org/xpra/issues/4655)
+* ⚡ OpenGL:
+  * [Catmull-Rom bicubic scaling shader](https://github.com/Xpra-org/xpra/pull/4819)
+  * [sigmoid upscaling and anti-ringing upscale shader](https://github.com/Xpra-org/xpra/pull/4826)
+  * [MS Windows can use OpenGL for opaque-region-covered alpha windows](https://github.com/Xpra-org/xpra/pull/4821)
+  * [fix `NV12` shader](https://github.com/Xpra-org/xpra/pull/4835)
+  * [support `YUV420P16` natively](https://github.com/Xpra-org/xpra/issues/4621)
+  * [faster client startup with `opengl=nocheck`](https://github.com/Xpra-org/xpra/issues/4768)
+* 🌈 Encodings:
+  * [`MediaFoundation` hardware video decoder for MS Windows](https://github.com/Xpra-org/xpra/pull/4860)
+  * [pre-process screen updates with filters (ie: `pytorch`)](https://github.com/Xpra-org/xpra/issues/4776)
+  * [prefer AV1](https://github.com/Xpra-org/xpra/pull/4854)
+  * [NVENC supports lossless mode with `hevc`](https://github.com/Xpra-org/xpra/pull/4850)
+* 🕮 Documentation:
+  * [network diagnostics](https://github.com/Xpra-org/xpra/issues/4740)
+  * [subsystems](https://github.com/Xpra-org/xpra/issues/3981)
+* ✨ Features:
+  * [wayland backend](https://github.com/Xpra-org/xpra/issues/387)
+  * [memory savings and optimizations](https://github.com/Xpra-org/xpra/issues/4880)
+  * [wireshark dissector](https://github.com/Xpra-org/xpra/issues/1188)
+  * [multiple content-types per window](https://github.com/Xpra-org/xpra/issues/4765)
+  * [faster content-type detection](https://github.com/Xpra-org/xpra/issues/4818)
+  * [content aware cairo upscaling filter](https://github.com/Xpra-org/xpra/pull/4806)
+  * [session recording client and replay tool](https://github.com/Xpra-org/xpra/issues/4812)
+  * [asynchronous initialization](https://github.com/Xpra-org/xpra/issues/4557)
+  * [more specific content types](https://github.com/Xpra-org/xpra/issues/4765)
+  * [notification forwarding fixes and improvements](https://github.com/Xpra-org/xpra/issues/4817)
+  * [fido2 authentication module](https://github.com/Xpra-org/xpra/issues/4516)
+  * [support `image/png` with Gtk clipboard backend (Wayland)](https://github.com/Xpra-org/xpra/pull/4717)
+  * [monitor geometry syncing tools](https://github.com/Xpra-org/xpra/issues/4723)
+  * [snap window resize to increment grid](https://github.com/Xpra-org/xpra/pull/4831)
+  * [support free-threaded builds](https://github.com/Xpra-org/xpra/issues/4782)
+  * [better unit test coverage](https://github.com/Xpra-org/xpra/issues/2873)
+  * [`xpra top` GUI](https://github.com/Xpra-org/xpra/issues/4874)
+* 📷 Webcam:
+  * [window mode](https://github.com/Xpra-org/xpra/issues/4867)
+  * [libcamera backend](https://github.com/Xpra-org/xpra/issues/3657)
+* 💄 Cosmetic:
+  * [honour MS Windows dark / light theme](https://github.com/Xpra-org/xpra/pull/4792)
+  * [session info graph labels for HiDPI displays](https://github.com/Xpra-org/xpra/pull/4856)
+  * [window encoders details in session info](https://github.com/Xpra-org/xpra/pull/4797)
+
+## [6.4] 2025-09-29
+* Platforms, build and packaging:
+  * [major modularization](https://github.com/Xpra-org/xpra/issues/4523)
+  * [Gtk-free server](https://github.com/Xpra-org/xpra/issues/3871)
+  * [MacOS seamless X11 server](https://github.com/Xpra-org/xpra/issues/4659)
+  * [faster unit tests](https://github.com/Xpra-org/xpra/issues/3680#issuecomment-3097000167)
+  * [memory aligned allocations on MS Windows](https://github.com/Xpra-org/xpra/issues/4620)
+  * [faster cython bindings](https://github.com/Xpra-org/xpra/issues/4617), [common utility module](https://github.com/Xpra-org/xpra/issues/4592)
+  * [pulseaudio for containers](https://github.com/Xpra-org/xpra/issues/4615)
+  * [remove `python-avahi` mDNS backend](https://github.com/Xpra-org/xpra/issues/4614)
+  * [deprecate legacy features](https://github.com/Xpra-org/xpra/issues/4496)
+* Encodings:
+  * [nvenc AV1 encoder](https://github.com/Xpra-org/xpra/issues/4612)
+  * [aom AV1 decoder](https://github.com/Xpra-org/xpra/issues/4618)
+  * [handle 8-bit pixel depth with mmap transfers](https://github.com/Xpra-org/xpra/issues/4579)
+  * [convert JpegXL background images for the html5 client](https://github.com/Xpra-org/xpra/issues/4590)
+  * [encoder server redundancy](https://github.com/Xpra-org/xpra/issues/4577)
+* Features:
+  * [emulate middle click button](https://github.com/Xpra-org/xpra/issues/4608)
+  * [make per-window menu more easily accessible](https://github.com/Xpra-org/xpra/issues/4542)
+  * [record correct pid for daemonized processes](https://github.com/Xpra-org/xpra/issues/4499)
+  * [configurable window grouping](https://github.com/Xpra-org/xpra/issues/4208)
+  * [blend window border with OpenGL backend](https://github.com/Xpra-org/xpra/issues/4540)
+  * [easier debug logging](https://github.com/Xpra-org/xpra/issues/4662) [and toggle](https://github.com/Xpra-org/xpra/issues/4666)
+  * [`start-[child-]on-disconnect`](https://github.com/Xpra-org/xpra/issues/4671)
+  * [dynamic child command substitutions](https://github.com/Xpra-org/xpra/issues/4672)
+  * [prettier splash screen](https://github.com/Xpra-org/xpra/issues/4675)
+  * [simple OTP screen authentication](https://github.com/Xpra-org/xpra/issues/4674)
+  * [smarter `info` requests](https://github.com/Xpra-org/xpra/issues/4677)
+  * [expose environment for launching client applications](https://github.com/Xpra-org/xpra/issues/4676)
+* Network:
+  * [stronger packet data types](https://github.com/Xpra-org/xpra/issues/4566)
+  * [honour `IdentityFile` and `IdentitiesOnly` in ssh configs](https://github.com/Xpra-org/xpra/issues/4598)
+  * [ssh host key verification for non-standard ports](https://github.com/Xpra-org/xpra/pull/4600)
+* Configuration:
+  * [configure refresh rate](https://github.com/Xpra-org/xpra/issues/3735#issuecomment-3209051804)
+  * [`fakescreenfps` when supported](https://github.com/Xpra-org/xpra/commit/06b07ab582ae1f4066b3678ef2a165604d2c62e3)
+
+## [6.3] 2025-03-23
+* Platforms, build and packaging:
+    * [rewritten MS Windows build script](https://github.com/Xpra-org/xpra/issues/4394)
+    * [`RHEL` 10 and clones](https://github.com/Xpra-org/xpra/issues/4282)
+    * [`weston` + `Xwayland` option for `xvfb`](https://github.com/Xpra-org/xpra/issues/4450)
+    * [per-branch version check](https://github.com/Xpra-org/xpra/issues/4386)
+    * [test tk client](https://github.com/Xpra-org/xpra/issues/4469)
+    * [test pyglet client](https://github.com/Xpra-org/xpra/issues/4467)
+    * [remove copyright end years](https://github.com/Xpra-org/xpra/issues/4455)
+* Configuration:
+    * [`xvfb` aliases](https://github.com/Xpra-org/xpra/issues/4456)
+    * [configure `xvfb` dialog](https://github.com/Xpra-org/xpra/issues/4456)
+    * [easily modify settings](https://github.com/Xpra-org/xpra/issues/4461)
+* Encodings:
+    * [AMD AMF encoder](https://github.com/Xpra-org/xpra/issues/511)
+    * [encoder server](https://github.com/Xpra-org/xpra/issues/4483)
+    * [avoid subsampling in lossless mode](https://github.com/Xpra-org/xpra/issues/4397)
+* Features:
+    * [server power events](https://github.com/Xpra-org/xpra/issues/4382)
+    * [ibus keyboard layouts](https://github.com/Xpra-org/xpra/issues/4449)
+    * [specify refresh rate range](https://github.com/Xpra-org/xpra/issues/3735)
+    * [save selection in run dialog](https://github.com/Xpra-org/xpra/issues/4432)
+    * [`OpenGL` `YUVA` support for `jpeg` with alpha](https://github.com/Xpra-org/xpra/issues/1765)
+    * [correctly blend border with `OpenGL` renderer](https://github.com/Xpra-org/xpra/issues/4540)
+* Network:
+    * [bi-directional `mmap`](https://github.com/Xpra-org/xpra/issues/4491)
+    * [`hyperv` connections](https://github.com/Xpra-org/xpra/issues/3666)
+    * [`nginx` proxy documentation](https://github.com/Xpra-org/xpra/issues/4435)
+    * [`http-header` authentication module](https://github.com/Xpra-org/xpra/issues/4438)
+    * [option for trusting connections](https://github.com/Xpra-org/xpra/issues/4436)
+    * [reusable authentication modules](https://github.com/Xpra-org/xpra/issues/4434)
+    * [reusable control commands](https://github.com/Xpra-org/xpra/issues/4363)
+    * [validate quic headers](https://github.com/Xpra-org/xpra/issues/3618)
+    * [`AES` fixes](https://github.com/Xpra-org/xpra/issues/4375)
+* Improvements:
+    * [skip unused slow imports](https://github.com/Xpra-org/xpra/issues/4454)
+    * [avoid loading `numpy` unnecessarily](https://github.com/Xpra-org/xpra/issues/4457)
+    * [generic modules](https://github.com/Xpra-org/xpra/issues/4523)
+
+## [6.2.0] 2024-10-09
+* Platforms, build and packaging:
+    * [pycuda for Fedora 41](https://github.com/Xpra-org/xpra/issues/4332)
+    * [move `opengl` module to top level](https://github.com/Xpra-org/xpra/commit/111afa5e028bea7b006bb6cb820e4104af8ba4e9)
+    * [re-enable cython csc module](https://github.com/Xpra-org/xpra/commit/b89ed18a344a30780b69a3288f8e741287e81e0e)
+* Fixes:
+    * [AES padding](https://github.com/Xpra-org/xpra/issues/4372)
+* Features:
+    * [PoC PyQt6 client](https://github.com/Xpra-org/xpra/issues/4314)
+    * [`minimal` command line switch](https://github.com/Xpra-org/xpra/issues/3953)
+    * [option to completely disable all of GStreamer](https://github.com/Xpra-org/xpra/issues/4330)
+    * [strongly enforce disabled subsystems](https://github.com/Xpra-org/xpra/issues/4307)
+    * [watch for start menu file changes reliably, on all platforms](https://github.com/Xpra-org/xpra/issues/3335)
+    * [improve transient and permanent hardware codec failures differently](https://github.com/Xpra-org/xpra/issues/4348)
+    * [continue to remove GTK](https://github.com/Xpra-org/xpra/issues/3871)
+    * [guess initial server display resolution](https://github.com/Xpra-org/xpra/issues/4302)
+* Network:
+    * [multi-processing proxy server with SSL](https://github.com/Xpra-org/xpra/issues/4362)
+    * [more control commands for proxy instances](https://github.com/Xpra-org/xpra/issues/4363)
+    * [inline more data in network packets](https://github.com/Xpra-org/xpra/issues/4366)
+    * [SSL setup made easy](https://github.com/Xpra-org/xpra/issues/4288)
+
+## [6.1] 2024-07-18
+* Platforms, build and packaging:
+    * [RHEL 10 builds](https://github.com/Xpra-org/xpra/issues/4282)
+    * make it easier to [setup a development environment](https://github.com/Xpra-org/xpra/issues/4244) and [to install the repositories](https://github.com/Xpra-org/xpra/issues/4245)
+* Encodings:
+    * [faster scaling of subsampled images without OpenGL](https://github.com/Xpra-org/xpra/issues/4209)
+    * [zero-copy drawing without OpenGL](https://github.com/Xpra-org/xpra/issues/4270)
+    * [scale YUV before converting to RGB](https://github.com/Xpra-org/xpra/issues/4209)
+    * [full range video compression](https://github.com/Xpra-org/xpra/issues/3837)
+    * [GPU checks from a containerized environment](https://github.com/Xpra-org/xpra/pull/4257)
+    * [colorspace fixes](https://github.com/Xpra-org/xpra/issues/3837)
+* Network:
+    * [WebTransport server](https://github.com/Xpra-org/xpra/issues/3376#issuecomment-2198059166)
+    * [QUIC fast-open](https://github.com/Xpra-org/xpra/commit/475531d9d4433fa8ac89d5d0ce96744d8519e56d)
+* Features:
+    * [handle display scaling correctly on more platforms](https://github.com/Xpra-org/xpra/issues/4205)
+    * [use native file chooser on some platforms](https://github.com/Xpra-org/xpra/issues/4222)
+    * [support custom window grouping](https://github.com/Xpra-org/xpra/issues/4208)
+    * [optional username verification for authentication modules](https://github.com/Xpra-org/xpra/issues/4294)
+    * [resize virtual display to a specific resolution only](https://github.com/Xpra-org/xpra/issues/4279)
+    * [filter environment exposed to xvfb subcommand](https://github.com/Xpra-org/xpra/issues/4252)
+* Cosmetic:
+    * many type hints added
+    * linter warnings fixed
+
+## [6.0] 2024-04-25
+* Platforms, build and packaging:
+    * [build packages for multiple python targets](https://github.com/Xpra-org/xpra/issues/3945)
+    * [require and take advantage of Python 3.10+](https://github.com/Xpra-org/xpra/issues/3930)
+    * [cythonize everything](https://github.com/Xpra-org/xpra/issues/3978) and [build test on git push](https://github.com/Xpra-org/xpra/commit/85bb9cf53d599f8133acc7efd63e052b4308e139)
+    * [workaround for distributions incompatible with CUDA](https://github.com/Xpra-org/xpra/issues/3808)
+    * [add `xpra-client-gnome` package](https://github.com/Xpra-org/xpra/commit/8a5c240e579da02db710c4cc17517aee570ed875)
+    * [use the system provided xxHash library](https://github.com/Xpra-org/xpra/issues/3929)
+    * [riscv64 builds](https://github.com/Xpra-org/xpra/issues/3936)
+    * [PEP 517: pyproject.toml](https://github.com/Xpra-org/xpra/issues/4085)
+* Features:
+    * [OpenGL core profile](https://github.com/Xpra-org/xpra/issues/2467)
+    * [`xpra configure` tool](https://github.com/Xpra-org/xpra/issues/3964)
+    * [faster `mmap`](https://github.com/Xpra-org/xpra/issues/4013)
+    * [make it easier to disable almost everything](https://github.com/Xpra-org/xpra/issues/3953), [audio](https://github.com/Xpra-org/xpra/issues/3835) or [video](https://github.com/Xpra-org/xpra/issues/3952)
+    * [remove legacy compatibility](https://github.com/Xpra-org/xpra/issues/3592)
+    * [try harder to locate the correct xauth file](https://github.com/Xpra-org/xpra/issues/3917)
+    * [honour MacOS backing scale factor with OpenGL](https://github.com/Xpra-org/xpra/commit/efe31046f9dc25587e572975cbdc150c5be721f1)
+    * [workspace support for MS Windows 10](https://github.com/Xpra-org/xpra/issues/1442)
+    * [readonly memoryviews](https://github.com/Xpra-org/xpra/issues/4110)
+* Network:
+    * [abstract sockets](https://github.com/Xpra-org/xpra/issues/4098)
+    * [wait for local server sockets to become available](https://github.com/Xpra-org/xpra/commit/53c5032ad7216770ee6198802d0fbbcf0799cdc1)
+    * [enable websocket upgrades without the html5 client](https://github.com/Xpra-org/xpra/issues/3932)
+    * [update ssh agent to active user](https://github.com/Xpra-org/xpra/issues/3593)
+    * [use libnm to access network information](https://github.com/Xpra-org/xpra/issues/3623)
+    * [ssl auto upgrade](https://github.com/Xpra-org/xpra/issues/3313)
+    * [honour `/etc/ssh/ssh_config`](https://github.com/Xpra-org/xpra/issues/4083)
+    * [`xpra list-clients`](https://github.com/Xpra-org/xpra/issues/4082)
+* Cosmetic:
+    * silence warnings: [#4023](https://github.com/Xpra-org/xpra/issues/4023), [#2177](https://github.com/Xpra-org/xpra/issues/2177), [#3988](https://github.com/Xpra-org/xpra/issues/3988), [#4028](https://github.com/Xpra-org/xpra/issues/4028)
+    * [easier call tracing](https://github.com/Xpra-org/xpra/issues/4125)
+    * [PEP 8: code style](https://github.com/Xpra-org/xpra/issues/4086)
+* Documentation:
+    * [ivshmem](https://github.com/Xpra-org/xpra/blob/master/docs/Subsystems/MMAP.md#virtio-shmem)
+    * [subsystems](https://github.com/Xpra-org/xpra/issues/3981)
+    * [authentication handlers](https://github.com/Xpra-org/xpra/blob/master/docs/Usage/Authentication.md#client-syntax)
+    * [record some SBOM data](https://github.com/Xpra-org/xpra/issues/4050)
+
+## [5.0] 2023-07-18
+* Major improvements:
+    * [QUIC transport](https://github.com/Xpra-org/xpra/issues/3376)
+    * [split packaging](https://github.com/Xpra-org/xpra/issues/3802)
+    * [freedesktop screencast / remotedesktop](https://github.com/Xpra-org/xpra/issues/3750) for X11 and Wayland
+    * ease of use: [easier basic commands](https://github.com/Xpra-org/xpra/issues/3841), [open html5 client](https://github.com/Xpra-org/xpra/issues/3842), [disable all audio features](https://github.com/Xpra-org/xpra/issues/3835)
+* Platforms, build and packaging:
+    * [Python 3.12 installations](https://github.com/Xpra-org/xpra/issues/3807)
+    * [replace Python2 builds](https://github.com/Xpra-org/xpra/issues/3652)
+    * [LTS feature deprecation](https://github.com/Xpra-org/xpra/issues/3592)
+    * [stricter type checks](https://github.com/Xpra-org/xpra/issues/3927)
+    * [more MacOS workarounds](https://github.com/Xpra-org/xpra/issues/3777)
+* Server:
+    * [try harder to find a valid menu prefix](https://github.com/Xpra-org/xpra/commit/a42e2343ee572ff2edb28ece0b38904969c75470)
+    * [exit with windows](https://github.com/Xpra-org/xpra/issues/3595)
+    * [side buttons with MS Windows shadow servers](https://github.com/Xpra-org/xpra/pull/3865)
+    * [mirror client monitor layout](https://github.com/Xpra-org/xpra/issues/3749)
+* Client:
+    * [allow keyboard shortcuts in readonly mode](https://github.com/Xpra-org/xpra/issues/3899)
+    * [show decoder statistics](https://github.com/Xpra-org/xpra/issues/3796)
+    * [keyboard layout switching shortcut](https://github.com/Xpra-org/xpra/pull/3859)
+    * [layout switching detection for MS Windows](https://github.com/Xpra-org/xpra/issues/3857)
+    * [mirror mouse cursor when sharing](https://github.com/Xpra-org/xpra/issues/3767)
+* Minor:
+    * [generic exec authentication module](https://github.com/Xpra-org/xpra/issues/3790)
+    * [audio `removesilence`](https://github.com/Xpra-org/xpra/issues/3709)
+    * [make pulseaudio real-time and high-priority scheduling modes configurable](https://github.com/Xpra-org/xpra/pull/3893)
+    * [use urrlib for parsing](https://github.com/Xpra-org/xpra/issues/3599)
+    * [GTK removal progress](https://github.com/Xpra-org/xpra/issues/3871)
+    * documentation updates and fixes: [broken links](https://github.com/Xpra-org/xpra/pull/3839), [typos](https://github.com/Xpra-org/xpra/pull/3836)
+* Network:
+    * [smaller handshake packet](https://github.com/Xpra-org/xpra/issues/3812)
+    * [SSL auto-upgrade](https://github.com/Xpra-org/xpra/issues/3313)
+    * [better IPv6](https://github.com/Xpra-org/xpra/issues/3853)
+    * [new packet format](https://github.com/Xpra-org/xpra/issues/1942)
+    * [ssh agent forwarding automatic switching when sharing](https://github.com/Xpra-org/xpra/issues/3593)
+    * [use libnm to query network devices](https://github.com/Xpra-org/xpra/issues/3623)
+    * [exclude more user data by default](https://github.com/Xpra-org/xpra/issues/3582)
+* Encodings:
+    * [use intra refresh](https://github.com/Xpra-org/xpra/issues/3830)
+    * [`stream` encoding for desktop mode](https://github.com/Xpra-org/xpra/issues/3872)
+    * [GStreamer codecs](https://github.com/Xpra-org/xpra/issues/3706)
+
+
+## [4.4] 2022-10-01
+* Platforms, build and packaging:
+    * [Native LZ4 bindings](https://github.com/Xpra-org/xpra/issues/3601)
+    * Safer native brotli bindings for [compression](https://github.com/Xpra-org/xpra/issues/3572) and [decompression](https://github.com/Xpra-org/xpra/issues/3258)
+    * [Native qrencode bindings](https://github.com/Xpra-org/xpra/issues/3578)
+    * [openSUSE build tweaks](https://github.com/Xpra-org/xpra/issues/3597), [Fedora 37](https://github.com/Xpra-org/xpra/commit/414a1ac9ae2775f1566a800aa1eb4688361f2c38), [Rocky Linux / Alma Linux / CentOS Stream : 8 and 9](https://github.com/Xpra-org/repo-build-scripts/commit/f53085abf3227e4b758c3f4c04fa96092fc2b599), [Oracle Linux](https://github.com/Xpra-org/repo-build-scripts/commit/56a2bf9a48e55924782eb777b05e2b37262868e5)
+    * [Debian finally moved to `libexec`](https://github.com/Xpra-org/xpra/issues/3493)
+    * [MS Windows taskbar integration](https://github.com/Xpra-org/xpra/issues/508)
+    * [SSH server support on MS Windows, including starting shadow sessions](https://github.com/Xpra-org/xpra/issues/3626)
+* Server:
+    * [Configurable vertical refresh rate](https://github.com/Xpra-org/xpra/issues/3600)
+    * [Virtual Monitors](https://github.com/Xpra-org/xpra/issues/56)
+    * [Multi-monitor desktop mode](https://github.com/Xpra-org/xpra/issues/3524)
+    * [Expand an existing desktop](https://github.com/Xpra-org/xpra/issues/3390)
+    * [Exit with windows](https://github.com/Xpra-org/xpra/issues/3595)
+    * [Full shadow keyboard mapping](https://github.com/Xpra-org/xpra/issues/2630)
+    * [xwait subcommand](https://github.com/Xpra-org/xpra/issues/3386)
+    * [guess content-type from parent pid](https://github.com/Xpra-org/xpra/issues/2753)
+    * [cups print backend status report](https://github.com/Xpra-org/xpra/issues/1228)
+    * [Override sockets on upgrade](https://github.com/Xpra-org/xpra/issues/3568)
+    * [Allow additional options to X server invocation](https://github.com/Xpra-org/xpra/issues/3553)
+    * Control commands for [modifying command environment](https://github.com/Xpra-org/xpra/issues/3502), and [read only flag](https://github.com/Xpra-org/xpra/issues/3466)
+    * [Start new commands via a proxy server's SSH listener](https://github.com/Xpra-org/xpra/issues/2898)
+* Shadow server:
+    * [Geometry restrictions](https://github.com/Xpra-org/xpra/issues/3384)
+    * [Shadow specific applications](https://github.com/Xpra-org/xpra/issues/3476)
+* Client:
+    * [Automatic keyboard grabs](https://github.com/Xpra-org/xpra/issues/3059)
+    * [Pointer confinement](https://github.com/Xpra-org/xpra/issues/3059)
+    * [Faster window initial data](https://github.com/Xpra-org/xpra/issues/3473)
+    * [Improved DPI detection on MS Windows](https://github.com/Xpra-org/xpra/issues/1526)
+    * [Show all current keyboard shortcuts](https://github.com/Xpra-org/xpra/issues/2779)
+    * [Preserve all options when reconnecting](https://github.com/Xpra-org/xpra/issues/3207)
+    * [Option to accept SSL mismatched host permanently](https://github.com/Xpra-org/xpra/issues/3305)
+    * [Forward all command line options](https://github.com/Xpra-org/xpra/issues/3566)
+    * [Smooth scrolling options](https://github.com/Xpra-org/xpra/issues/3127)
+    * [Per-window scaling](https://github.com/Xpra-org/xpra/issues/3454) - experimental
+    * [Workaround Wayland startup hangs](https://github.com/Xpra-org/xpra/issues/3630)
+* Security and authentication:
+    * [Configurable information disclosure](https://github.com/Xpra-org/xpra/issues/3582)
+    * [Keycloak authentication](https://github.com/Xpra-org/xpra/issues/3486)
+    * [Capability based authentication](https://github.com/Xpra-org/xpra/issues/3575)
+    * [Authentication for web server scripts](https://github.com/Xpra-org/xpra/issues/3100)
+    * [OTP authentication](https://github.com/Xpra-org/xpra/issues/2906)
+    * [Workaround paramiko `No existing session` error](https://github.com/Xpra-org/xpra/issues/3223)
+* Encodings and latency:
+    * [Option to cap picture quality](https://github.com/Xpra-org/xpra/issues/3420)
+    * [Expose scaling quality](https://github.com/Xpra-org/xpra/issues/3598)
+    * [NVJPEG decoder](https://github.com/Xpra-org/xpra/issues/3504) (WIP - leaks memory)
+    * [AVIF encoding](https://github.com/Xpra-org/xpra/issues/3457)
+    * [selective `scroll` encoding detection](https://github.com/Xpra-org/xpra/issues/3519)
+* Network:
+    * [SOCKS proxy connection support](https://github.com/Xpra-org/xpra/issues/2105)
+    * [SSH agent forwarding](https://github.com/Xpra-org/xpra/issues/2303)
+    * [proxy network performance improvement](https://github.com/Xpra-org/xpra/issues/2976)
+    * [SSH workarounds for polluted stream premable](https://github.com/Xpra-org/xpra/issues/3610)
+* Misc:
+    * [easier xpra subcommand invocation](https://github.com/Xpra-org/xpra/issues/3371)
+* Refactoring and preparation for the next LTS release:
+    * [Feature deprecation](https://github.com/Xpra-org/xpra/issues/3592)
+    * [Remove "app menus" support](https://github.com/Xpra-org/xpra/issues/2163)
+    * [Remove ancient complicated code](https://github.com/Xpra-org/xpra/issues/3537)
+    * [Simplify the build file](https://github.com/Xpra-org/xpra/issues/3577)
+    * [More robust info handlers](https://github.com/Xpra-org/xpra/issues/3509)
+    * [Remove scary warnings](https://github.com/Xpra-org/xpra/issues/3625)
+    * [f-strings](https://github.com/Xpra-org/xpra/issues/3579)
+
+
+## [4.3] 2021-12-05
+* Platforms, build and packaging:
+	* [arm64 support](https://github.com/Xpra-org/xpra/issues/3291), including [nvenc and nvjpeg](https://github.com/Xpra-org/xpra/issues/3378)
+	* [non-system header builds (eg: conda)](https://github.com/Xpra-org/xpra/issues/3360)
+	* [fixed MacOS shadow start via ssh](https://github.com/Xpra-org/xpra/issues/3343)
+	* [parallel builds](https://github.com/Xpra-org/xpra/issues/3255)
+	* [don't ship too may pillow plugins](https://github.com/Xpra-org/xpra/issues/3133)
+	* [easier access to documentation](https://github.com/Xpra-org/xpra/issues/3015)
+	* [Python 3.10 buffer api compatibility](https://github.com/Xpra-org/xpra/issues/3031)
+* Misc:
+	* [make it easier to silence OpenGL validation warnings](https://github.com/Xpra-org/xpra/issues/3380)
+	* [don't wait for printers](https://github.com/Xpra-org/xpra/issues/3170)
+	* [make it easier to autostart](https://github.com/Xpra-org/xpra/issues/3134)
+	* [`clean` subcommand](https://github.com/Xpra-org/xpra/issues/3099)
+	* [flexible 'run_scaled' subcommand](https://github.com/Xpra-org/xpra/issues/3303)
+	* [more flexible key shortcuts configuration](https://github.com/Xpra-org/xpra/issues/3183)
+* Encodings and latency:
+	* [significant latency and performance improvements](https://github.com/Xpra-org/xpra/issues/3337)
+	* [spng decoder](https://github.com/Xpra-org/xpra/issues/3373) and [encoder](https://github.com/Xpra-org/xpra/issues/3374)
+	* [jpeg with transparency](https://github.com/Xpra-org/xpra/issues/3367)
+	* [faster argb module](https://github.com/Xpra-org/xpra/issues/3361)
+	* [faster nvjpeg module using CUDA, add transparency](https://github.com/Xpra-org/xpra/issues/2984)
+	* [faster xshape scaling](https://github.com/Xpra-org/xpra/issues/1226)
+	* [downscale jpeg and webp](https://github.com/Xpra-org/xpra/issues/3333)
+	* [disable av-sync for applications without audio](https://github.com/Xpra-org/xpra/issues/3351)
+	* [opaque region support](https://github.com/Xpra-org/xpra/issues/3317)
+	* [show FPS on client window](https://github.com/Xpra-org/xpra/issues/3311)
+	* [nvenc to use the same device context as nvjpeg](https://github.com/Xpra-org/xpra/issues/3195)
+	* [nvenc disable unsupported presets](https://github.com/Xpra-org/xpra/issues/3136)
+* Network:
+	* [make it easier to use SSL](https://github.com/Xpra-org/xpra/issues/3299)
+	* [support more AES modes: GCM, CFB and CTR](https://github.com/Xpra-org/xpra/issues/3247)
+	* [forked rencodeplus encoder](https://github.com/Xpra-org/xpra/issues/3229)
+* Server:
+	* [shadow specific areas or monitors](https://github.com/Xpra-org/xpra/issues/3320)
+	* [faster icon lookup](https://github.com/Xpra-org/xpra/issues/3326)
+	* [don't trust _NET_WM_PID](https://github.com/Xpra-org/xpra/issues/3251)
+	* [move all sessions to a subdirectory](https://github.com/Xpra-org/xpra/issues/3217)
+	* [more reliable server cleanup](https://github.com/Xpra-org/xpra/issues/3218)
+	* [better VNC support](https://github.com/Xpra-org/xpra/issues/3256)
+	* [more seamless server upgrades](https://github.com/Xpra-org/xpra/issues/541)
+	* [source /etc/profile](https://github.com/Xpra-org/xpra/issues/3083)
+	* [switch input method to ibus](https://github.com/Xpra-org/xpra/issues/2359)
+
+
 ## [4.2] 2021-05-18
 * [use pinentry for password prompts](https://github.com/Xpra-org/xpra/issues/3002) and [ssh prompts](https://github.com/Xpra-org/xpra/commit/2d2022d184f31f53c2328b5e5ca804e5ea46ff6c)
 * [nvjpeg encoder](https://github.com/Xpra-org/xpra/issues/2984) - also requires [this commit](https://github.com/Xpra-org/xpra-html5/commit/cd846f0055276ecd9b021767a13be05a16e833eb) to the [html5 client](https://github.com/Xpra-org/xpra-html5/)
@@ -198,7 +759,7 @@
     * clipboard: restrict clipboard data transfers size
     * audio: support wasapi on MS Windows
 * code cleanups, etc
-	
+
 
 ## [2.4] 2018-10-13
 * SSH client integration (paramiko)
@@ -231,7 +792,7 @@
 * buildbot upgrade
 * more reliable unit tests
 * fixes and workarounds for Java client applications
-* locally authenticated users can shutdown proxy servers
+* locally authenticated users can shut down proxy servers
 * restrict potential privileged information leakage
 * enhanced per-client window filtering
 * remove extra pixel copy in opengl enabled client
@@ -251,7 +812,7 @@
 * upload notification and management
 * shadow servers multi window mode
 * tighter client OS integratioin
-* client window positioning and multi-screen support
+* client window positioning and multiscreen support
 * unique application icon used as tray icon
 * multi stop or attach
 * control start commands
@@ -277,7 +838,7 @@
 * new OpenGL backends, with support for GTK3 on most platforms
 	   and window transparency on MS Windows
 * optimized webp encoding, supported in HTML5 client
-* uinput virtual pointer device for supporting fine grained scrolling
+* uinput virtual pointer device for supporting fine-grained scrolling
 * connection strings now support the standard URI format protocol://host:port/
 * rencode is now used by default for the initial packet
 * skip sending audio packets when inactive
@@ -286,16 +847,16 @@
 * clipboard support with GTK3
 * displayfd command line option
 * cosmetic system tray menu layout changes
-* dbus service for the system wide proxy server (stub)
+* dbus service for the system-wide proxy server (stub)
 * move mmap file to $XDG_RUNTIME_DIR (where applicable)
 * password prompt dialog in client
 * fixed memory leaks
 
 
 ## [2.1] 2017-07-24
-* improve system wide proxy server, logind support on, socket activation
+* improve system-wide proxy server, logind support on, socket activation
 * new authentication modules:
-    * new posix peercred authentication module (used by system wide proxy)
+    * new posix peercred authentication module (used by system-wide proxy)
     * new sqlite authentication module
 * split packages for RPM, MS Windows and Mac OS
 * digitally signed MS Windows installers
@@ -324,7 +885,7 @@
 ## [2.0] 2017-03-17
 * dropped support for outdated OS and libraries (long list)
 * 64-bit builds for MS Windows and MacOSX
-* MS Windows MSYS2 based build system with fully up to date libraries
+* MS Windows MSYS2 based build system with fully up-to-date libraries
 * MS Windows full support for named-pipe connections
 * MS Windows and MacOSX support for mmap transfers
 * more configurable mmap options to support KVM's ivshmem
@@ -396,7 +957,7 @@
 * fix password leak in server log file
 * fix keyboard layout change handling
 * fix openSUSE RPM packaging dependencies
-* fix video region API stickyness
+* fix video region API stickiness
 * fix application iconification support
 * fix XShape performance when scaling
 * fix file transfer packet handling and checksum validation
@@ -507,7 +1068,7 @@
 * lz4 faster modes with automatic speed tuning
 * server file upload from system tray
 * new subcommand: "xpra showconfig"
-* option to select a specific clibpoard to synchronize with (MS Windows only)
+* option to select a specific clipboard to synchronize with (MS Windows only)
 * faster OpenGL screen updates: group screen updates
 * dbus server for easier runtime control
 * replace calls to setxkbmap with native X11 API
@@ -634,7 +1195,7 @@
 * fix sound communication errors not causing subprocess termination
 * fix Xorg path detection for Fedora 22 onwards
 * fix invalid list of output colorspaces with x264
-* fix bug report tool window so it can be used more than once
+* fix bug report tool window, so it can be used more than once
 * fix bug report tool log file error with Vista onwards
 * fix bug report screenshots on MS Windows with multiple screens
 * fix shadow mode on MS Windows with multiple screens
@@ -720,7 +1281,7 @@
 * client log output forwarding to the server
 * fixed workarea coordinates detection for MS Windows clients
 * improved video region detection and handling
-* more complete support for window states (keep above, below, sticky, etc..) and general window manager responsabilities
+* more complete support for window states (keep above, below, sticky, etc..) and general window manager responsibilities
 * allow environment variables passed to children to be specified in the config files
 * faster reformatting of window pixels before compression stage
 * support multiple delta regions and expire them (better compression)
@@ -763,7 +1324,7 @@
 * better clipboard compression support
 * better packet level network tuning
 * support for input methods
-* xpra info cleanups and improvments (show children, more versions, etc)
+* xpra info cleanups and improvements (show children, more versions, etc)
 * integrated keyboard layout detection on *nix
 * upgrade and shadow now ignore start child
 * improved automatic encoding selection, also faster
@@ -816,7 +1377,7 @@
 * fix compatibility older versions of pygtk (centos5)
 * fix compatibility with python 2.4 (centos5)
 * fix AltGr workaround with win32 clients
-* fix some missing keys with 'fr' keyboard layout (win32)
+* fix some missing keys with `fr` keyboard layout (win32)
 * fix installation on systems without python-glib (centos5)
 * fix Xorg version detection for Fedora rawhide
 
@@ -1041,7 +1602,7 @@ v0.13.5-3 2014-06-14
 * server exit command, which leaves Xvfb running
 * publish session via mDNS
 * faster OSX shadow server
-* OSX client two way clipboard support
+* OSX client two-way clipboard support
 * OSX keyboard improvements, swap command and control keys
 * support for transparency with OpenGL window rendering
 * support for transparency with 8-bit PNG modes
@@ -1156,7 +1717,7 @@ v0.13.5-3 2014-06-14
 
 ## [0.10.1] 2013-08-20
 * fix avcodec buffer pointer errors on some 32-bit Linux
-* fix invalid time convertion
+* fix invalid time conversion
 * fix OpenGL scaling with fractions
 * compilation fix for some newer versions of libav
 * disable OpenGL on Ubuntu 12.04 and earlier (non functional)
@@ -1170,7 +1731,7 @@ v0.13.5-3 2014-06-14
 * performance: X11 shared memory (XShm) pixels transfers
 * performance: zero-copy window pixels to picture encoders
 * performance: zero copy decoded pixels to window (but not with OpenGL..)
-* performance: multi-threaded x264 encoding and decoding
+* performance: multithreaded x264 encoding and decoding
 * support for speed tuning (latency vs bandwidth) with more encodings (png, jpeg, rgb)
 * support for grayscale and palette based png encoding
 * support for window and tray transparency
@@ -1188,7 +1749,7 @@ v0.13.5-3 2014-06-14
 * support for different window layouts with custom widgets
 * basic support of OSX shadow servers
 * don't try to synchronize with clipboards that do not exist (for shadow servers mostly)
-* refactoring: move features and components to sub-modules
+* refactoring: move features and components to submodules
 * refactoring: split X11 bindings from pure gtk code
 * refactoring: codecs split encoding and decoding side
 * refactoring: move more common code to utility classes
@@ -1253,7 +1814,7 @@ v0.13.5-3 2014-06-14
 * fix selection timestamp parsing
 * fix crash due to logging code location
 * fix pixel area request dimensions for lossless edges
-* fix advertized tray visual property
+* fix advertised tray visual property
 * fix cursors are too small with some applications
 * fix crash when low level debug code is enabled
 * reset cursors when disabling cursor forwarding
@@ -1347,7 +1908,7 @@ v0.13.5-3 2014-06-14
 
 
 ## [0.8.3] 2013-02-12
-* Python 2.4 compatiblity fixes (CentOS 5.x)
+* Python 2.4 compatibility fixes (CentOS 5.x)
 * fix static builds of vpx and x264
 
 
@@ -1384,7 +1945,7 @@ v0.13.5-3 2014-06-14
 * fix modal windows support
 * fix default mouse cursor: now uses the client's default cursor
 * fix "double-apple" in menu on OSX
-* fix short lived windows: avoid doing unnecessary work, avoid re-registering handlers
+* fix short-lived windows: avoid doing unnecessary work, avoid re-registering handlers
 * fix limit the number of raw packets per client to prevent DoS via memory exhaustion
 * fix authentication: ensure salt is per connection
 * fix for ubuntu global application menus
@@ -1395,7 +1956,7 @@ v0.13.5-3 2014-06-14
 * more aggressive picture quality tuning
 * better CPU utilization
 * new command line options and tray menu to trade latency for bandwidth
-* x264 disable unecessary I-frames and avoid IDR frames
+* x264 disable unnecessary I-frames and avoid IDR frames
 * performance and latency optimizations in critical sections
 * avoid server loops: prevent the client from connecting to itself
 * group windows according to the remote application they belong to
@@ -1421,8 +1982,8 @@ v0.13.5-3 2014-06-14
 * send window icons in dedicated compressed packet (smaller new-window packets, faster)
 * detect overly large main packets
 * partial/initial Java/AWT keyboard support
-* py2exe, ebuild and distutils improvements: faster and cleaner builds, discarding unwanted modules
-* OSX and MS Windows build updates: newer py2app, gtk-mac-bundler, pywin32 and support libraries
+* `py2exe`, `ebuild` and `distutils` improvements: faster and cleaner builds, discarding unwanted modules
+* OSX and MS Windows build updates: newer `py2app`, `gtk-mac-bundler`, `pywin32` and support libraries
 * OSX command line path fix
 * updated libx264 and liba## [] on OSX
 * updated Cython to 0.17.4 for all binary builds
@@ -1478,13 +2039,13 @@ v0.13.5-3 2014-06-14
 
 ## [0.7.2] 2012-11-07
 * fix version string hiding ssh password prompt
-* fix focus handling for applications setting XWMHints.input to False (ie: Java)
+* fix focus handling for applications setting `XWMHints.input` to False (ie: Java)
 * fix ssh shared connection mode: do not kill it on Ctrl-C
 * fix sanitization of aspect ratio hints
 * fix undefined variable exception in window setup/cleanup code
 * fix undefined variable exception in window damage code
 * fix dimensions used for calculating the optimal picture encoding
-* reduce Xdummy memory usage by limitting to lower maxmimum resolutions
+* reduce Xdummy memory usage by limiting to lower maximum resolutions
 
 
 ## [0.7.1] 2012-10-21
@@ -1641,7 +2202,7 @@ v0.13.5-3 2014-06-14
 * fix potential double free in x264 error path
 * fix logging format error on "window dimensions have changed.." (parameter grouping was wrong)
 * fix colour bleeding with x264 (ie: green on black text)
-* remove incorrect and unnecessary callback to setup_xprops which may have caused the pulseaudio flag to use the wrong value
+* remove incorrect and unnecessary callback to `setup_xprops` which may have caused the pulseaudio flag to use the wrong value
 * delay 'check packet size' to allow the limit to be raised - important over slower links where it triggers more easily
 
 
@@ -1664,7 +2225,7 @@ v0.13.5-3 2014-06-14
 * fix accounting of client decode time: ignore figure in case of decoding error
 * fix subversion build information detection on MS Windows
 * fix some binary packages which were missing some menu icons
-* restore keyboard compatiblity code for MS Windows and OSX clients
+* restore keyboard compatibility code for MS Windows and OSX clients
 * use padded buffers to prevent colourspace conversion from reading random memory
 * release Python's GIL during vpx and x264 compression and colourspace conversion
 * better UI launcher: UI improvements, detect encodings, fix standalone/win32 usage, minimize window once the client has started
@@ -1702,7 +2263,7 @@ v0.13.5-3 2014-06-14
 * fix Xvfb deadlock on shutdown
 * fix wrongly removing unix domain socket on startup failure
 * fix wrongly killing Xvfb on startup failure
-* fix race in network code and meta data packets
+* fix race in network code and metadata packets
 * ensure clients use raw_packets if the server supports it (fixes 'gibberish' compressed packet errors)
 * fix screen resolution reported by the server
 * fix maximum packet size check wrongly dropping valid connections
@@ -1772,7 +2333,7 @@ v0.13.5-3 2014-06-14
 * prevent DoS: limit number of concurrent connections attempting login 20
 * prevent DoS: limit initial packet size (memory exhaustion: 32KB)
 * mmap: options to place sockets in /tmp and share mmap area across users via unix groups
-* remove large amount of compatiblity code for older versions
+* remove large amount of compatibility code for older versions
 * fix for Mac OS X clients sending hexadecimal keysyms
 * fix for clipboard sharing and some applications (ie: Qt)
 * notifications systems with dbus: re-connect if needed
@@ -1850,7 +2411,7 @@ v0.13.5-3 2014-06-14
 * key mappings: try to reset modifier keys as well as regular keys
 * key mappings: apply keymap using Cython code rather than execing xmodmap
 * key mappings: fire change callbacks only once when all the work is done
-* use dbus for tray notifications if available, prefered to pynotify
+* use dbus for tray notifications if available, preferred to pynotify
 * show full version information in about dialog
 
 
@@ -2022,7 +2583,7 @@ This release primarily contains cleanups and bugfixes for xpra.
 
 ### General:
 * Logging cleanup -- all logging now goes through the Python
-logging framework instead of using raw 'prints'.  By default
+logging framework instead of using raw 'prints'.  By default,
 debug logging is suppressed, but can be enabled in a fine- or
 coarse-grained way.
 

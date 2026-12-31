@@ -5,11 +5,10 @@
 
 import browser_cookie3  # @UnresolvedImport
 
-from xpra.os_util import strtobytes
+from xpra.util.str_fn import strtobytes
 
 
-def get_headers(host, port):    #pylint: disable=unused-argument
-    headers = {}
+def get_headers(host: str, _port: int) -> dict[bytes, bytes]:     # pylint: disable=unused-argument
     cookie_domain = host
     cookie_string = ''
     # get cookies for domain and all parent domains except tld
@@ -18,8 +17,9 @@ def get_headers(host, port):    #pylint: disable=unused-argument
         for c in cj:
             cookie = c.name + "=" + c.value + "; "
             # add if cookie doesn't already exist from subdomain
-            if not c.name + "=" in cookie_string:
+            if c.name + "=" not in cookie_string:
                 cookie_string += cookie
         cookie_domain = cookie_domain.split('.', 1)[1]
-    headers[b"Cookie"] = strtobytes(cookie_string)
-    return headers
+    return {
+        b"Cookie": strtobytes(cookie_string),
+    }

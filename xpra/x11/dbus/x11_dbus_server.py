@@ -6,7 +6,7 @@
 
 import dbus.service
 
-from xpra.server.dbus.dbus_server import DBUS_Server, INTERFACE
+from xpra.server.dbus.server import DBUS_Server, INTERFACE
 from xpra.log import Logger
 
 log = Logger("dbus", "server")
@@ -16,15 +16,21 @@ class X11_DBUS_Server(DBUS_Server):
 
     @dbus.service.method(INTERFACE)
     def SyncXvfb(self):
-        self.server.do_repaint_root_overlay()
+        if root_overlay := self.server.subsystems.get("root-overlay"):
+            root_overlay.do_repaint()
 
     @dbus.service.method(INTERFACE)
     def ResetXSettings(self):
-        self.server.update_all_server_settings(True)
+        if xsettings := self.server.get_subsystem("xsettings"):
+            xsettings.update_all_server_settings(True)
 
     @dbus.service.method(INTERFACE, in_signature='ii')
     def SetDPI(self, xdpi, ydpi):
-        self.server.set_dpi(xdpi, ydpi)
+        xdpi, ydpi = int(xdpi), int(ydpi)
+        if xdpi <= 0 or ydpi <= 0:
+            raise ValueError(f"invalid dpi {xdpi}x{ydpi}")
+        if display := self.server.get_subsystem("display"):
+            display.update_dpi(xdpi, ydpi)
 
     @dbus.service.method(INTERFACE, in_signature='ii', out_signature='ii')
     def SetScreenSize(self, width, height):
@@ -32,4 +38,5 @@ class X11_DBUS_Server(DBUS_Server):
 
     @dbus.service.method(INTERFACE)
     def ShowAllWindows(self):
-        self.server.show_all_windows()
+        if window := self.server.get_subsystem("window"):
+            window.show_all_windows()

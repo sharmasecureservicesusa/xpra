@@ -1,0 +1,2 @@
+deb [signed-by=/usr/share/keyrings/xpra.gpg] https://xpra.org/ sid main
+deb [signed-by=/usr/share/keyrings/xpra.gpg] https://xpra.org/beta/ sid main

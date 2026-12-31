@@ -1,197 +1,252 @@
 # This file is part of Xpra.
-# Copyright (C) 2014-2020 Antoine Martin <antoine@xpra.org>
+# Copyright (C) 2014 Antoine Martin <antoine@xpra.org>
 # Xpra is released under the terms of the GNU GPL v2, or, at your option, any
 # later version. See the file COPYING for details.
 
 import os
-import time
+from math import sqrt
 from io import BytesIO
-import PIL
-from PIL import Image, ImagePalette     #@UnresolvedImport
+from typing import Any
+from collections.abc import Sequence
 
-from xpra.util import envbool
-from xpra.os_util import bytestostr
+import PIL
+from PIL import Image, ImagePalette, __version__ as pil_version
+
+from xpra.common import roundup
+from xpra.codecs.debug import may_save_image
+from xpra.codecs.image import ImageWrapper
+from xpra.util.objects import typedict
+from xpra.util.str_fn import csv, hexstr
 from xpra.net.compression import Compressed
 from xpra.log import Logger
 
 log = Logger("encoder", "pillow")
 
-SAVE_TO_FILE = envbool("XPRA_SAVE_TO_FILE")
 ENCODE_FORMATS = os.environ.get("XPRA_PILLOW_ENCODE_FORMATS", "png,png/L,png/P,jpeg,webp").split(",")
 
+Image.init()
 
-def get_version():
+try:
+    pil_major = int(pil_version.split(".")[0])
+except ValueError:
+    pil_major = 0
+
+
+try:
+    # pylint: disable=ungrouped-imports
+    from PIL.Image import Palette, Resampling
+
+    ADAPTIVE = Palette.ADAPTIVE
+    WEB = Palette.WEB
+    NEAREST = Resampling.NEAREST
+    BILINEAR = Resampling.BILINEAR
+    BICUBIC = Resampling.BICUBIC
+    LANCZOS = Resampling.LANCZOS
+except ImportError:
+    # location for older versions:
+    from PIL.Image import ADAPTIVE, WEB  # type: ignore
+    from PIL.Image import NEAREST, BILINEAR, BICUBIC, LANCZOS  # type: ignore
+
+
+def get_version() -> str:
     return PIL.__version__
+
 
 def get_type() -> str:
     return "pillow"
 
-def do_get_encodings():
+
+def do_get_encodings() -> Sequence[str]:
     log("PIL.Image.SAVE=%s", Image.SAVE)
-    encodings = []
+    encodings: list[str] = []
     for encoding in ENCODE_FORMATS:
-        #strip suffix (so "png/L" -> "png")
+        # strip suffix (so "png/L" -> "png")
         stripped = encoding.split("/")[0].upper()
         if stripped in Image.SAVE:
             encodings.append(encoding)
     log("do_get_encodings()=%s", encodings)
-    return encodings
+    return tuple(encodings)
 
-def get_encodings():
+
+def get_encodings() -> Sequence[str]:
     return ENCODINGS
 
-ENCODINGS = do_get_encodings()
 
-def get_info() -> dict:
-    return  {
-            "version"       : get_version(),
-            "encodings"     : get_encodings(),
-            }
+ENCODINGS: Sequence[str] = do_get_encodings()
 
 
-def encode(coding : str, image, quality : int, speed : int, supports_transparency : bool, grayscale : bool=False, resize=None):
-    log("pillow.encode%s", (coding, image, quality, speed, supports_transparency, grayscale, resize))
-    assert coding in ("jpeg", "webp", "png", "png/P", "png/L"), "unsupported encoding: %s" % coding
-    assert image, "no image to encode"
-    pixel_format = bytestostr(image.get_pixel_format())
-    palette = None
-    w = image.get_width()
-    h = image.get_height()
-    rgb = {
-        "RLE8"  : "P",
-        "XRGB"  : "RGB",
-        "BGRX"  : "RGB",
-        "RGBX"  : "RGB",
-        "RGBA"  : "RGBA",
-        "BGRA"  : "RGBA",
-        "BGR"   : "RGB",
-        }.get(pixel_format, pixel_format)
+def get_info() -> dict[str, Any]:
+    return {
+        "version": get_version(),
+        "encodings": get_encodings(),
+    }
+
+
+def get_resample_filter(speed: int):
+    if speed >= 95:
+        return NEAREST
+    if speed > 80:
+        return BILINEAR
+    if speed >= 30:
+        return BICUBIC
+    return LANCZOS
+
+
+# convert to simple on or off mask:
+# set all pixel values below 128 to 255, and the rest to 0
+def alpha_mask_value(a: int) -> int:
+    # without branch, same as:
+    # return 255 if a <= 128 else 0
+    return int(a <= 128) * 255
+
+
+def pillow_palette(image: ImageWrapper) -> list[tuple[int, int, int]]:
+    palette: list[tuple[int, int, int]] = []
+    # pillow requires 8 bit palette values,
+    # but we get 16-bit values from the image wrapper (X11 palettes are 16-bit):
+    for r, g, b in image.get_palette():
+        palette.append((r >> 8) & 0xFF)
+        palette.append((g >> 8) & 0xFF)
+        palette.append((b >> 8) & 0xFF)
+    return palette
+
+
+def encode(coding: str, image: ImageWrapper, options: typedict) -> tuple[str, Compressed, dict[str, Any], int, int, int, int]:
+    log("pillow.encode%s", (coding, image, options))
+    quality = options.intget("quality", 50)
+    speed = options.intget("speed", 50)
+    supports_transparency = options.boolget("alpha", True)
+    grayscale = options.boolget("grayscale", False)
+    pixel_format: str = image.get_pixel_format()
+    palette: list[tuple[int, int, int]] = []
+    w: int = image.get_width()
+    h: int = image.get_height()
     bpp = 32
-    pixels = image.get_pixels()
-    assert pixels, "failed to get pixels from %s" % image
-    #remove transparency if it cannot be handled,
-    #and deal with non 24-bit formats:
-    if pixel_format=="r210":
-        stride = image.get_rowstride()
-        from xpra.codecs.argb.argb import r210_to_rgba, r210_to_rgb #@UnresolvedImport
-        if supports_transparency:
-            pixels = r210_to_rgba(pixels, w, h, stride, w*4)
+    in_stride = image.get_rowstride()
+    rowstride = in_stride
+    pixels = image.get_plane(0)
+    if not pixels:
+        raise RuntimeError(f"failed to get pixels from {image}")
+    # remove transparency if it cannot be handled,
+    # and deal with non-24-bit formats:
+    if pixel_format == "r210":
+        from xpra.codecs.argb.argb import r210_to_rgba, r210_to_rgb  # pylint: disable=import-outside-toplevel
+        has_alpha = options.intget("depth", 24) == 32
+        if has_alpha and supports_transparency:
+            rowstride = w * 4
+            pixels = r210_to_rgba(pixels, w, h, in_stride, w * 4)
             pixel_format = "RGBA"
-            rgb = "RGBA"
         else:
-            image.set_rowstride(image.get_rowstride()*3//4)
-            pixels = r210_to_rgb(pixels, w, h, stride, w*3)
+            rowstride = roundup(w * 3, 2)
+            pixels = r210_to_rgb(pixels, w, h, in_stride, rowstride)
             pixel_format = "RGB"
-            rgb = "RGB"
             bpp = 24
-    elif pixel_format=="BGR565":
-        from xpra.codecs.argb.argb import bgr565_to_rgbx, bgr565_to_rgb    #@UnresolvedImport
-        if supports_transparency:
-            image.set_rowstride(image.get_rowstride()*2)
-            pixels = bgr565_to_rgbx(pixels)
-            pixel_format = "RGBA"
-            rgb = "RGBA"
-        else:
-            image.set_rowstride(image.get_rowstride()*3//2)
-            pixels = bgr565_to_rgb(pixels)
-            pixel_format = "RGB"
-            rgb = "RGB"
-            bpp = 24
-    elif pixel_format=="RLE8":
+    elif pixel_format == "BGR565":
+        from xpra.codecs.argb.argb import bgr565_to_rgb  # pylint: disable=import-outside-toplevel
+        rowstride = in_stride * 3 // 2
+        pixels = bgr565_to_rgb(pixels)
+        pixel_format = "RGB"
+        bpp = 24
+    elif pixel_format == "RLE8":
         pixel_format = "P"
-        palette = []
-        #pillow requires 8 bit palette values,
-        #but we get 16-bit values from the image wrapper (X11 palettes are 16-bit):
-        for r, g, b in image.get_palette():
-            palette.append((r>>8) & 0xFF)
-            palette.append((g>>8) & 0xFF)
-            palette.append((b>>8) & 0xFF)
+        palette = pillow_palette(image)
         bpp = 8
-    else:
-        assert pixel_format in ("RGBA", "RGBX", "BGRA", "BGRX", "BGR", "RGB"), "invalid pixel format '%s'" % pixel_format
+    elif pixel_format not in ("RGBA", "RGBX", "BGRA", "BGRX", "BGR", "RGB", "XRGB"):
+        raise ValueError(f"invalid pixel format {pixel_format!r}")
+    rgb: str = {
+        "XRGB": "RGB",
+        "BGRX": "RGB",
+        "RGBX": "RGB",
+        "RGBA": "RGBA",
+        "BGRA": "RGBA",
+        "BGR": "RGB",
+    }.get(pixel_format, pixel_format)
+    pil_import_format = pixel_format.replace("A", "a")
     try:
-        #PIL cannot use the memoryview directly:
-        if isinstance(pixels, memoryview):
+        # older versions cannot use the memoryview directly:
+        if pil_major < 10 and isinstance(pixels, memoryview):
             pixels = pixels.tobytes()
-        #it is safe to use frombuffer() here since the convert()
-        #calls below will not convert and modify the data in place
-        #and we save the compressed data then discard the image
-        im = Image.frombuffer(rgb, (w, h), pixels, "raw", pixel_format, image.get_rowstride(), 1)
+        # it is safe to use frombuffer() here since the convert()
+        # calls below will not convert and modify the data in place,
+        # and we save the compressed data then discard the image
+        im = Image.frombuffer(rgb, (w, h), pixels, "raw", pil_import_format, rowstride, 1)
+        if im.mode != rgb:
+            # `frombuffer` maps `RGBX` pixels as they are, in a mode which png cannot save:
+            im = im.convert(rgb)
+    except Exception as e:
+        log("Image.frombuffer%s", (
+            rgb, (w, h), len(pixels),
+            "raw", pil_import_format, rowstride, 1),
+            exc_info=True)
+        log.error(f"Error: pillow failed to import image as {pil_import_format!r}:")
+        log.estr(e)
+        log.error(" for %s", image)
+        log.error(f" pixel data: %i %s, with {rowstride=}", len(pixels), type(pixels))
+        raise
+    try:
         if palette:
             im.putpalette(palette)
-            im.palette = ImagePalette.ImagePalette("RGB", palette = palette, size = len(palette))
-        if coding!="png/L" and grayscale:
-            if rgb.find("A")>=0 and supports_transparency and coding!="jpeg":
+            im.palette = ImagePalette.ImagePalette("RGB", palette=palette)
+        if coding != "png/L" and grayscale:
+            if rgb.find("A") >= 0 and supports_transparency and coding != "jpeg":
                 im = im.convert("LA")
             else:
                 im = im.convert("L")
             rgb = "L"
             bpp = 8
-        elif coding.startswith("png") and not supports_transparency and rgb=="RGBA":
+        elif rgb == "RGBA" and (coding == "jpeg" or not supports_transparency):
             im = im.convert("RGB")
             rgb = "RGB"
             bpp = 24
-    except Exception:
-        log.error("PIL_encode%s converting %s pixels from %s to %s failed",
-                  (w, h, coding, "%s bytes" % image.get_size(), pixel_format, image.get_rowstride()), type(pixels), pixel_format, rgb, exc_info=True)
+    except Exception as e:
+        log.error("Error: pillow failed to convert image")
+        log.estr(e)
+        log.error(" for %s", im)
         raise
-    client_options = {}
-    if resize:
-        if speed>=95:
-            resample = "NEAREST"
-        elif speed>80:
-            resample = "BILINEAR"
-        elif speed>=30:
-            resample = "BICUBIC"
-        else:
-            resample = "LANCZOS"
-        resample_value = getattr(Image, resample, 0)
-        im = im.resize(resize, resample=resample_value)
-        client_options["resample"] = resample
+    scaled_width = options.intget("scaled-width", w)
+    scaled_height = options.intget("scaled-height", h)
+    client_options: dict[str, Any] = {}
+    if (scaled_width, scaled_height) != (w, h):
+        resample = get_resample_filter(speed)
+        im = im.resize((scaled_width, scaled_height), resample=resample)
+        client_options["resample"] = getattr(resample, "name", str(resample))
     if coding in ("jpeg", "webp"):
-        #newer versions of pillow require explicit conversion to non-alpha:
-        if pixel_format.find("A")>=0:
-            im = im.convert("RGB")
         q = int(min(100, max(1, quality)))
-        kwargs = im.info
+        kwargs: dict[str, Any] = dict(im.info)
         kwargs["quality"] = q
-        client_options["quality"] = q
-        if coding=="jpeg" and speed<50:
-            #(optimizing jpeg is pretty cheap and worth doing)
-            kwargs["optimize"] = True
-            client_options["optimize"] = True
-        elif coding=="webp" and q>=100:
-            kwargs["lossless"] = 1
-        pil_fmt = coding.upper()
-    else:
-        assert coding in ("png", "png/P", "png/L"), "unsupported encoding: %s" % coding
-        if coding in ("png/L", "png/P") and supports_transparency and rgb=="RGBA":
-            #grab alpha channel (the last one):
-            #we use the last channel because we know it is RGBA,
-            #otherwise we should do: alpha_index= image.getbands().index('A')
-            alpha = im.split()[-1]
-            #convert to simple on or off mask:
-            #set all pixel values below 128 to 255, and the rest to 0
-            def mask_value(a):
-                if a<=128:
-                    return 255
-                return 0
-            mask = Image.eval(alpha, mask_value)
+        if coding == "webp":
+            kwargs["method"] = int(speed < 10)
+            if q >= 100:
+                kwargs["lossless"] = True
+                kwargs["quality"] = 0
+            client_options["quality"] = min(100, max(0, 10 + round(sqrt(sqrt(q * 100) * 100))))
         else:
-            #no transparency
-            mask = None
-        if coding=="png/L":
-            im = im.convert("L", palette=Image.ADAPTIVE, colors=255)
+            # jpeg:
+            # (optimizing jpeg is pretty cheap and worth doing)
+            kwargs["optimize"] = speed < 50
+            client_options["quality"] = min(99, q)
+        pil_fmt = coding.upper()
+    elif coding in ("png", "png/P", "png/L"):
+        # default to no transparency:
+        mask = None
+        if coding in ("png/L", "png/P") and supports_transparency and rgb == "RGBA":
+            # grab alpha channel (the last one):
+            # we use the last channel because we know it is RGBA,
+            # otherwise we should do: alpha_index= image.getbands().index('A')
+            alpha = im.split()[-1]
+            mask = Image.eval(alpha, alpha_mask_value)
+        if coding == "png/L":
+            im = im.convert("L", palette=ADAPTIVE, colors=255)
             bpp = 8
-        elif coding=="png/P":
-            #convert to 255 indexed colour if:
+        elif coding == "png/P":
+            # convert to 255 indexed colour if:
             # * we're not in palette mode yet (source is >8bpp)
             # * we need space for the mask (256 -> 255)
-            if palette is None or mask:
-                #I wanted to use the "better" adaptive method,
-                #but this does NOT work (produces a black image instead):
-                #im.convert("P", palette=Image.ADAPTIVE)
-                im = im.convert("P", palette=Image.WEB, colors=255)
+            if mask or not palette:
+                # I wanted to use the "better" adaptive method,
+                # but this does NOT work (produces a black image instead):
+                # im.convert("P", palette=Image.ADAPTIVE)
+                im = im.convert("P", palette=WEB, colors=255)
             bpp = 8
         kwargs = im.info
         if mask:
@@ -199,53 +254,63 @@ def encode(coding : str, image, quality : int, speed : int, supports_transparenc
             im.paste(255, mask)
             client_options["transparency"] = 255
             kwargs["transparency"] = 255
-        if speed==0:
-            #optimizing png is very rarely worth doing
-            kwargs["optimize"] = True
-            client_options["optimize"] = True
-        #level can range from 0 to 9, but anything above 5 is way too slow for small gains:
-        #76-100   -> 1
-        #51-76    -> 2
-        #etc
-        level = max(1, min(5, (125-speed)//25))
+        # optimizing png is very rarely worth doing
+        kwargs["optimize"] = speed == 0
+        # level can range from 0 to 9, but anything above 5 is way too slow for small gains:
+        # 76-100   -> 1
+        # 51-76    -> 2
+        # etc
+        level = max(1, min(5, (100 - speed) // 25))
         kwargs["compress_level"] = level
-        #no need to expose to the client:
-        #client_options["compress_level"] = level
-        #default is good enough, no need to override, other options:
-        #DEFAULT_STRATEGY, FILTERED, HUFFMAN_ONLY, RLE, FIXED
-        #kwargs["compress_type"] = Image.DEFAULT_STRATEGY
+        # no need to expose to the client:
+        # client_options["compress_level"] = level
+        # default is good enough, no need to override, other options:
+        # DEFAULT_STRATEGY, FILTERED, HUFFMAN_ONLY, RLE, FIXED
+        # kwargs["compress_type"] = Image.DEFAULT_STRATEGY
         pil_fmt = "PNG"
+    else:
+        raise ValueError(f"unsupported encoding: {coding!r}")
     buf = BytesIO()
     im.save(buf, pil_fmt, **kwargs)
-    if SAVE_TO_FILE:    # pragma: no cover
-        filename = "./%s.%s" % (time.time(), pil_fmt)
-        im.save(filename, pil_fmt)
-        log.info("saved %s to %s", coding, filename)
-    log("sending %sx%s %s as %s, mode=%s, options=%s", w, h, pixel_format, coding, im.mode, kwargs)
     data = buf.getvalue()
+    may_save_image(pil_fmt, data)
+    log("sending %sx%s %s as %s, mode=%s, options=%s", w, h, pixel_format, coding, im.mode, kwargs)
     buf.close()
     return coding, Compressed(coding, data), client_options, image.get_width(), image.get_height(), 0, bpp
 
-def selftest(full=False):
+
+def selftest(full=False) -> None:
     global ENCODINGS
-    from xpra.os_util import hexstr
-    from xpra.codecs.codec_checks import make_test_image
-    img = make_test_image("BGRA", 32, 32)
+    # pylint: disable=import-outside-toplevel
+    from xpra.codecs.checks import make_test_image
+    img = make_test_image("BGRA", 128, 128)
+    vrange: Sequence[int] = (50,)
     if full:
         vrange = (0, 50, 100)
-    else:
-        vrange = (50, )
     for encoding in tuple(ENCODINGS):
+        q = s = 0
+        alpha = False
         try:
             for q in vrange:
                 for s in vrange:
                     for alpha in (True, False):
-                        v = encode(encoding, img, q, s, False, alpha)
+                        v = encode(encoding, img, typedict({
+                            "quality": q,
+                            "speed": s,
+                            "alpha": alpha,
+                        }))
                         assert v, "encode output was empty!"
                         cdata = v[1].data
                         log("encode(%s)=%s", (encoding, img, q, s, alpha), hexstr(cdata))
         except Exception as e:  # pragma: no cover
-            l = log.warn
-            l("Pillow error saving %s with quality=%s, speed=%s, alpha=%s", encoding, q, s, alpha)
-            l(" %s", e, exc_info=True)
-            ENCODINGS.remove(encoding)
+            log_fn = log.warn
+            log_fn("Pillow error saving %s with quality=%s, speed=%s, alpha=%s", encoding, q, s, alpha)
+            log_fn(" %s", e, exc_info=True)
+            encs: list[str] = list(ENCODINGS)
+            encs.remove(encoding)
+            ENCODINGS = tuple(encs)
+
+
+if __name__ == "__main__":
+    selftest(True)
+    print(csv(get_encodings()))

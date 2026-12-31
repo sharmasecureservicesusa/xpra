@@ -6,24 +6,28 @@
 
 import unittest
 
+# pylint: disable=import-outside-toplevel
+
 
 class TestNVUtil(unittest.TestCase):
 
-    def test_nvutil(self):
-        from xpra.codecs.nv_util import get_nvml_driver_version, get_proc_driver_version
+    def test_nvutil(self) -> None:
+        from xpra.codecs.nvidia.util import get_nvml_driver_version, get_proc_driver_version
         v1 = get_nvml_driver_version()
         v2 = get_proc_driver_version()
         if v1 and v2:
-            assert v1==v2
+            assert v1 == v2, f"versions differ: {v1} (nvml) and {v2} (proc)"
+
 
 def main():
     try:
-        from xpra.codecs import nv_util
-        assert nv_util
+        from xpra.codecs.nvidia import util
+        assert util
     except ImportError:
-        print("nv_util codec not installed - test skipped")
+        print("nvidia.util codec not installed - test skipped")
     else:
         unittest.main()
+
 
 if __name__ == '__main__':
     main()

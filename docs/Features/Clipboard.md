@@ -1,23 +1,54 @@
-# ![Clipboard](https://xpra.org/icons/clipboard.png) Clipboard
+# Clipboard
 
 This feature allows you to copy from outside the xpra session and paste inside it, and vice versa.
 For various reasons, this doesn't always work quite as well as expected - see below for more details.
 
 
+<div class="docs-section-heading" markdown="1">
+
 ## Platform specific issues:
+
+</div>
+
 * Mac OSX and MS Windows clients only have a single clipboard selection whereas X11 has three: `CLIPBOARD`, `PRIMARY` and `SECONDARY`; therefore we need to choose which one to exchange with: see `local-clipboard` and `remote-clipboard` switches
+* Mac OSX and MS Windows clients synchronize the remote `PRIMARY` selection by default: see [selections](#selections) below
 * on MS Windows, the OS requests the clipboard data as soon as we claim ownership
 * on MacOS, we have to use polling to see client-side changes
 * the HTML5 client can only access the clipboard when the browser decides it is appropriate to do so: usually following clicks or specific key combinations, it may also request permission once and this cannot be easily enabled afterwards once it has been denied
 * Wayland severely restricts access to the clipboard, making it impossible to synchronize it properly
 
+<div class="docs-section-heading" markdown="1">
+
 ## Configuration Options
+
+</div>
+
+* `clipboard`: `auto`, `yes`, `no`, `all`, or the name of a clipboard implementation
 * `clipboard-direction`: can be used to restrict the direction of the clipboard data transfers. This setting is also available from the system tray menu.
 * `clipboard-filter-file`: can be used to filter out clipboard contents using a file containing regular expressions
+* `clipboard-targets`: the clipboard targets (data formats) which can be exchanged, as a comma separated list. The default value `safe` only allows the groups of targets `text`, `uri` (file and URL lists), `rtf`, `pdf` and `image`, which can also be used on their own (ie: `--clipboard-targets=text`) or removed with the `no-` prefix (ie: `--clipboard-targets=safe,no-image`). `all` allows every target, and any other value is a regular expression matching the whole target name. To enable extra formats for trusted applications, add them to the default list, ie: `--clipboard-targets=safe,chromium/x-web-custom-data`. Formats which carry serialized objects are always discarded, see [#5212](https://github.com/Xpra-org/xpra/issues/5212)
 * `local-clipboard` / `remote-clipboard`: can be used to select which clipboard selection to synchronize with
 
+### Selections
+The default `auto` setting synchronizes all the selections supported by the platform.
+On MS Windows and MacOS, `auto` is equivalent to `all`.
+
+`--clipboard=all` enables every selection that the platform can handle.
+On Mac OSX and MS Windows clients, this adds the `PRIMARY` selection, which is handled as a special case since it does not exist locally:
+* it is only ever synchronized from the server to the client, we never claim it
+* the server just notifies us when its contents change, and we then request the data using a slow timer (200ms, configurable with the `XPRA_CLIPBOARD_PRIMARY_DELAY` environment variable) so that selecting text with the mouse does not flood the connection
+* the data we receive is saved to the local `CLIPBOARD` selection, without claiming the remote `CLIPBOARD`
+* a `CLIPBOARD` token or a local clipboard change cancels any pending `PRIMARY` request, so that a real copy always wins over a mouse selection: if the request had already been sent, its reply is discarded instead
+
+This is implemented by `PrimaryProxyMixin` in [xpra/clipboard/primary.py](../../xpra/clipboard/primary.py), which both platform backends share.
+
+
+<div class="docs-section-heading" markdown="1">
 
 ## Technical Constraints
+
+</div>
+
 Clipboard support is an ongoing struggle.
 
 You must ensure that there are no other clipboard synchronization tools already running as those are very likely to interfere and cause synchronization loops, wasted bandwidth, trigger application bugs, etc
@@ -25,7 +56,7 @@ You must ensure that there are no other clipboard synchronization tools already 
 In particular, avoid using the clipboard synchronization from your virtualization solution if you use one (ie: virtualbox, vmware, etc), or from tools like synergy. Alternatively, you can disable xpra's clipboard instead. Just avoid running both at the same time.
 
 
-<details>
+<details markdown="1">
   <summary>Debugging</summary>
 
 ### Tool
@@ -38,7 +69,7 @@ The easiest way to test the clipboard on X11 platforms is to use `xclip` tool to
   ```
 * To print the contents of the "primary" clipboard:
   ```shell
-  xclip -o -selection primary`
+  xclip -o -selection primary
   ```
 
 Note: on win32, you will need to change the clipboard currently in use to match the one you modify, this must be done before changing the value to ensure it is propagated.
@@ -48,20 +79,24 @@ just add `-d clipboard` to your xpra command line.
 </details>
 
 
+<div class="docs-section-heading" markdown="1">
+
 ## Useful Pointers
+
+</div>
+
+For low level implementation details, see [clipboard subsystem](../Subsystems/Clipboard.md).
+
 * [How does X11 clipboard handle multiple data formats?](http://stackoverflow.com/questions/3571179/how-does-x11-clipboard-handle-multiple-data-formats)
 * [x11-clipboard.cpp](http://www.virtualbox.org/svn/vbox/trunk/src/VBox/GuestHost/SharedClipboard/x11-clipboard.cpp) from `VirtualBox`
 * [operating system specific clipboards](http://en.wikipedia.org/wiki/Clipboard_(computing)#Operating_system-specific_clipboards) on wikipedia
-* [The X11 clipboard](http://pvanhoof.be/files/Problems%20of%20the%20X11%20clipboard.pdf) _An overview of it's problems and a proposed solution_
+* [The X11 clipboard](http://pvanhoof.be/files/Problems%20of%20the%20X11%20clipboard.pdf) _An overview of its problems and a proposed solution_
 And here is a good quote from it:
-  _Clipboard sharing and network transparency: It's nearly impossible to make the clipboard shared across different desktop computers. In fact it is possible, but such an implementation would be needlessly difficult and complex. The same can be said 
+  _Clipboard sharing and network transparency: It's nearly impossible to make the clipboard shared across different desktop computers. In fact, it is possible, but such an implementation would be needlessly difficult and complex. The same can be said
 of support for virtualization (Qemu, Xen, VMWare). Sharing the clipboard between a virtual machine and the desktop itself is painfully difficult to implement correctly (in case X11 is running on the host operating system)._
 
-### Source code
-[xpra/clipboard](../xpra/tree/master/xpra/clipboard/)
 
-
-<details>
+<details markdown="1">
   <summary>Related tickets</summary>
 
 * [#2312](https://github.com/Xpra-org/xpra/issues/2312) clipboard images with html5 client

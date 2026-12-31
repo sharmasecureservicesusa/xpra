@@ -5,22 +5,23 @@
 #log-dir = /run/user/$UID
 #log-dir = ~/.xpra
 #log-dir = /tmp
+#log-dir = ${XPRA_SESSION_DIR}
 log-dir = %(log_dir)s
 
 # Log file:
-log-file = $DISPLAY.log
+log-file = server.log
 
-# Delegate "start" and "start-desktop" subcommands to the system-wide proxy server instance
+# Delegate "seamless" and "desktop" subcommands to the system-wide proxy server instance
 #start-via-proxy = auto
 start-via-proxy = no
 
 # Scripts that can modify the environment of the server:
 #source = /etc/xpra/server.env
+%(source)s
 
-# Scripts that can modify the environment of the commands started by the server:
-#source-start = /etc/profile
+# Scripts that can modify the environment of the commands started by the server
 # This one is useful for avoiding delays when running gnome applications:
-#source-start = gnome-keyring-daemon -s
+#source-start = gnome-keyring-daemon --start
 
 # Environment variables for children started
 # with 'start-child' or 'start':
@@ -63,7 +64,8 @@ exit-with-children = no
 #start-child-on-last-client-exit = xterm
 
 
-# Start a dbus-daemon:
+# Start a private dbus-daemon for a virtual session (seamless, desktop or monitor).
+# Servers attaching to an existing session, including shadow and expand, reuse its bus if available.
 # dbus-launch =
 # dbus-launch = /usr/bin/dbus-launch --close-stderr
 dbus-launch = dbus-launch --sh-syntax --close-stderr
@@ -71,11 +73,6 @@ dbus-launch = dbus-launch --sh-syntax --close-stderr
 # Start a dbus server which can be used to interact with the server process:
 #dbus-control = no
 dbus-control = %(dbus_control)s
-
-# Forward client dbus rpc requests:
-# (requires client configuration)
-#dbus-proxy = no
-dbus-proxy = %(dbus_proxy)s
 
 # A wrapper for executing all sub-commands:
 # exec-wrapper = vglrun --
@@ -85,15 +82,31 @@ dbus-proxy = %(dbus_proxy)s
 #start-new-commands = no
 start-new-commands = yes
 
+# Allows clients to shutdown or exit the server,
+# 'auto' allows it for servers, proxy servers use their default policy:
+#client-shutdown = no
+#client-shutdown = yes
+client-shutdown = auto
+
 # Start a pulseaudio server with each session:
 pulseaudio = %(pulseaudio)s
 
 # pulseaudio server start command:
-pulseaudio-command = %(pulseaudio_command)s
+#pulseaudio-command = %(pulseaudio_command)s
+#pulseaudio-command = pulseaudio --start -n --daemonize=false --system=false --exit-idle-time=-1 \
+#     --load=module-suspend-on-idle \
+#     '--load=module-null-sink sink_name=Xpra-Speaker sink_properties=device.description="Xpra\ Speaker"' \
+#     '--load=module-null-sink sink_name=Xpra-Microphone sink_properties=device.description="Xpra\ Microphone"' \
+#     '--load=module-remap-source source_name=Xpra-Mic-Source source_properties=device.description="Xpra\ Mic\ Source" master=Xpra-Microphone.monitor channels=1' \
+#     '--load=module-native-protocol-unix socket=$XPRA_PULSE_SERVER' \
+#     '--load=module-dbus-protocol' '--load=module-x11-publish' --log-level=2 --log-target=stderr --enable-memfd=no
+# Note: only uncomment the above setting if you want to adjust the
+# pulseaudio command string, so the actual default value can depend on
+# the XPRA_PULSEAUDIO_* environment variables.
 
 # commands used to configure the pulseaudio server:
 # pactl set-source-volume SomeSource 20%%
-%(pulseaudio_configure_commands)s
+pulseaudio-configure-commands = %(pulseaudio_configure_commands)s
 
 
 # Systemd specific options:

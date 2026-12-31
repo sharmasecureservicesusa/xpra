@@ -1,218 +1,256 @@
 #!/usr/bin/env python3
 # This file is part of Xpra.
-# Copyright (C) 2011-2021 Antoine Martin <antoine@xpra.org>
-# Copyright (C) 2008, 2009, 2010 Nathaniel Smith <njs@pobox.com>
+# Copyright (C) 2011 Antoine Martin <antoine@xpra.org>
+# Copyright (C) 2008 Nathaniel Smith <njs@pobox.com>
 # Xpra is released under the terms of the GNU GPL v2, or, at your option, any
 # later version. See the file COPYING for details.
 
-from collections import namedtuple
+from typing import Any
+from collections.abc import Callable, Sequence, Sized
+from dataclasses import dataclass
 
-from xpra.util import envbool
-from xpra.net.header import LZ4_FLAG, ZLIB_FLAG, LZO_FLAG, BROTLI_FLAG
+from xpra.util.env import envbool, envint
+from xpra.util.str_fn import memoryview_to_bytes
+from xpra.common import SizedBuffer
+
+# all the compressors we know about:
+ALL_COMPRESSORS: Sequence[str] = ("lz4", "zlib", "lzo", "brotli", "zstd", "none")
+
+VALID_COMPRESSORS: Sequence[str] = ("lz4", "brotli", "zstd")
+
+# the compressors we may want to use, in the best compatibility order:
+TRY_COMPRESSORS: Sequence[str] = ("lz4", "zstd", "brotli", "none")
+# order for performance:
+PERFORMANCE_ORDER: Sequence[str] = ("none", "lz4", "zstd", "brotli")
+# require compression (disallow 'none'):
+PERFORMANCE_COMPRESSION: Sequence[str] = ("lz4", "zstd", "brotli")
+
+MIN_COMPRESS_SIZE = envint("XPRA_MIN_COMPRESS_SIZE", 378)
+MAX_DECOMPRESSED_SIZE: int = envint("XPRA_MAX_DECOMPRESSED_SIZE", 256*1024*1024)
 
 
-MAX_SIZE = 256*1024*1024
-
-#all the compressors we know about, in best compatibility order:
-ALL_COMPRESSORS = ("zlib", "lz4", "lzo", "brotli", "none")
-#order for performance:
-PERFORMANCE_ORDER = ("none", "lz4", "lzo", "zlib", "brotli")
-
-
-Compression = namedtuple("Compression", ["name", "version", "python_version", "compress", "decompress"])
-
-COMPRESSION = {}
+@dataclass
+class Compression:
+    name: str
+    version: str
+    compress: Callable[[SizedBuffer, int], tuple[int, SizedBuffer]]
+    decompress: Callable[[SizedBuffer, int], SizedBuffer]
 
 
-def init_lz4():
-    from lz4 import VERSION, block
-    from lz4.version import version
-    import struct
-    block_compress = block.compress
-    block_decompress = block.decompress
-    LZ4_HEADER = struct.Struct(b'<L')
-    def lz4_compress(packet, level):
+COMPRESSION: dict[str, Compression] = {}
+
+
+def init_lz4() -> Compression:
+    # pylint: disable=import-outside-toplevel
+    # pylint: disable=redefined-outer-name
+    from xpra.net.lz4.lz4 import compress, decompress, get_version  # @UnresolvedImport
+    from xpra.net.protocol.header import LZ4_FLAG
+
+    def lz4_compress(data: SizedBuffer, level: int) -> tuple[int, memoryview]:
         flag = min(15, level) | LZ4_FLAG
-        if level>=7:
-            return flag, block_compress(packet, mode="high_compression", compression=level)
-        if level<=3:
-            return flag, block_compress(packet, mode="fast", acceleration=8-level*2)
-        return flag, block_compress(packet)
-    def lz4_decompress(data):
-        size = LZ4_HEADER.unpack_from(data[:4])[0]
-        #it would be better to use the max_size we have in protocol,
-        #but this hardcoded value will do for now
-        if size>MAX_SIZE:
-            sizemb = size//1024//1024
-            maxmb = MAX_SIZE//1024//1024
-            raise Exception("uncompressed data is too large: %iMB, limit is %iMB" % (sizemb, maxmb))
-        return block_decompress(data)
-    return Compression("lz4", version, VERSION.encode("latin1"), lz4_compress, lz4_decompress)
+        return flag, compress(data, acceleration=max(0, 5 - level // 3))
 
-def init_lzo():
-    import lzo  #@UnresolvedImport
-    def lzo_compress(packet, level):
-        if isinstance(packet, memoryview):
-            packet = packet.tobytes()
-        return level | LZO_FLAG, lzo.compress(packet)
-    return Compression("lzo", lzo.LZO_VERSION_STRING, lzo.__version__, lzo_compress, lzo.decompress)
+    def lz4_decompress(data: SizedBuffer, max_size: int = MAX_DECOMPRESSED_SIZE) -> memoryview:
+        return decompress(data, max_size=max_size)
 
-def init_brotli():
-    import brotli
-    def brotli_compress(packet, level):
-        if len(packet)>1024*1024:
+    return Compression("lz4", get_version(), lz4_compress, lz4_decompress)
+
+
+def init_brotli() -> Compression:
+    # pylint: disable=import-outside-toplevel
+    # pylint: disable=redefined-outer-name
+    from xpra.net.protocol.header import BROTLI_FLAG
+    from xpra.net.brotli.compressor import compress, get_version  # @UnresolvedImport
+    from xpra.net.brotli.decompressor import decompress  # @UnresolvedImport
+    brotli_decompress = decompress
+    brotli_compress = compress
+    brotli_version = get_version()
+
+    def brotli_compress_shim(packet: SizedBuffer, level: int) -> tuple[int, memoryview]:
+        if len(packet) > 1024 * 1024:
             level = min(9, level)
         else:
             level = min(11, level)
-        if not isinstance(packet, bytes):
+        if not isinstance(packet, (bytes, bytearray, memoryview)):
             packet = bytes(str(packet), 'UTF-8')
-        return level | BROTLI_FLAG, brotli.compress(packet, quality=level)
-    return Compression("brotli", None, brotli.__version__, brotli_compress, brotli.decompress)
+        return level | BROTLI_FLAG, brotli_compress(packet, quality=level)
 
-def init_zlib():
-    import zlib
-    def zlib_compress(packet, level):
-        level = max(1, level//2)
-        if isinstance(packet, memoryview):
-            packet = packet.tobytes()
-        elif not isinstance(packet, bytes):
-            packet = bytes(str(packet), 'UTF-8')
-        return level + ZLIB_FLAG, zlib.compress(packet, level)
-    def zlib_decompress(data):
-        if isinstance(data, memoryview):
-            data = data.tobytes()
-        return zlib.decompress(data)
-    return Compression("zlib", None, zlib.__version__, zlib_compress, zlib_decompress)
+    return Compression("brotli", brotli_version, brotli_compress_shim, brotli_decompress)
 
-def init_none():
-    def nocompress(packet, _level):
-        if not isinstance(packet, bytes):
-            packet = bytes(str(packet), 'UTF-8')
-        return 0, packet
-    def nodecompress(v):
+
+def init_zstd() -> Compression:
+    # pylint: disable=import-outside-toplevel
+    # pylint: disable=redefined-outer-name
+    from xpra.net.protocol.header import ZSTD_FLAG
+    from xpra.net.zstd.zstd import compress, decompress, get_version  # @UnresolvedImport
+    zstd_decompress = decompress
+    zstd_compress = compress
+    zstd_version = get_version()
+
+    def zstd_compress_shim(packet: SizedBuffer, level: int) -> tuple[int, memoryview]:
+        if not isinstance(packet, (bytes, bytearray, memoryview)):
+            packet = bytes(str(packet), "UTF-8")
+        return min(15, level) | ZSTD_FLAG, zstd_compress(packet, level=level)
+
+    return Compression("zstd", zstd_version, zstd_compress_shim, zstd_decompress)
+
+
+def init_none() -> Compression:
+
+    def nocompress(data: SizedBuffer, _level) -> tuple[int, SizedBuffer]:
+        if isinstance(data, bytes):
+            return 0, data
+        return 0, memoryview_to_bytes(data)
+
+    def nodecompress(v: SizedBuffer, _max_size: int = MAX_DECOMPRESSED_SIZE) -> SizedBuffer:
         return v
-    return Compression("none", None, None, nocompress, nodecompress)
+
+    return Compression("none", "0", nocompress, nodecompress)
 
 
-def init_all():
-    for x in list(ALL_COMPRESSORS)+["none"]:
-        if not envbool("XPRA_%s" % (x.upper()), True):
+INIT_FUNCTIONS: dict[str, Callable[[], Compression]] = {
+    "lz4": init_lz4,
+    "brotli": init_brotli,
+    "zstd": init_zstd,
+    "none": init_none,
+}
+
+
+def init_compressors(*names: str) -> None:
+    for x in names:
+        assert x not in ("compressors", "all"), "attempted to recurse!"
+        if not envbool("XPRA_" + x.upper(), True):
             continue
-        fn = globals().get("init_%s" % x)
+        if x not in ("lz4", "brotli", "zstd", "none"):
+            from xpra.log import Logger
+            logger = Logger("network", "protocol")
+            logger.warn(f"Warning: invalid compressor {x} specified")
+            continue
+        fn = INIT_FUNCTIONS[x]
         try:
             c = fn()
             assert c
             COMPRESSION[x] = c
-        except (ImportError, AttributeError):
+        except (TypeError, ImportError, AttributeError):
+            # pylint: disable=import-outside-toplevel
             from xpra.log import Logger
             logger = Logger("network", "protocol")
-            logger.debug("no %s", x, exc_info=True)
-init_all()
+            logger(f"no {x}", exc_info=True)
+
+
+def init_all() -> None:
+    init_compressors(*(list(TRY_COMPRESSORS) + ["zstd", "none"]))
 
 
 def use(compressor) -> bool:
     return compressor in COMPRESSION
 
 
-def get_compression_caps() -> dict:
-    caps = {}
-    for x in ALL_COMPRESSORS:
+def get_compression_caps(full_info: int = 1) -> dict[str, Any]:
+    caps: dict[str, Any] = {}
+    for x in TRY_COMPRESSORS:
         c = COMPRESSION.get(x)
         if c is None:
             continue
         ccaps = caps.setdefault(x, {})
-        if c.version:
+        if full_info > 1 and c.version:
             ccaps["version"] = c.version
-        if c.python_version:
-            pcaps = ccaps.setdefault("python-%s" % x, {})
-            pcaps[""] = True
-            if c.python_version is not None:
-                pcaps["version"] = c.python_version
-        #legacy format - only used for zlib:
-        if x=="zlib":
-            ccaps[""] = True
+        ccaps[""] = True
     return caps
 
-def get_enabled_compressors(order=ALL_COMPRESSORS):
+
+def get_enabled_compressors(order=TRY_COMPRESSORS) -> Sequence[str]:
     return tuple(x for x in order if x in COMPRESSION)
 
-def get_compressor(name):
+
+def get_compressor(name: str) -> Callable:
     c = COMPRESSION.get(name)
-    assert c is not None, "'%s' compression is not supported" % name
-    return c.compress
-
-
-def sanity_checks():
-    if not use("lzo") and not use("lz4"):
-        from xpra.log import Logger
-        logger = Logger("network", "protocol")
-        if not use("zlib"):
-            logger.warn("Warning: all the compressors are unavailable or disabled,")
-            logger.warn(" performance may suffer in some cases")
-        else:
-            logger.warn("Warning: zlib is the only compressor enabled")
-            logger.warn(" install and enable lz4 support for better performance")
+    if c is not None:
+        return c.compress
+    raise ValueError(f"{name!r} compression is not supported")
 
 
 class Compressed:
-    def __init__(self, datatype, data, can_inline=False):
-        assert data is not None, "compressed data cannot be set to None"
+    __slots__ = ("datatype", "data", "can_inline")
+
+    def __init__(self, datatype: str, data: SizedBuffer | Sequence, can_inline=True):
+        if not data and not isinstance(data, Sequence):
+            raise ValueError(f"missing compressed data, got {data!r} ({type(data)})")
         self.datatype = datatype
         self.data = data
         self.can_inline = can_inline
+
     def __len__(self):
         return len(self.data)
+
     def __repr__(self):
-        return  "Compressed(%s: %i bytes)" % (self.datatype, len(self.data))
+        return f"Compressed({self.datatype}: {len(self.data)} bytes)"
 
 
 class LevelCompressed(Compressed):
-    def __init__(self, datatype, data, level, algo, can_inline):
+    __slots__ = ("level", "algorithm")
+
+    def __init__(self, datatype: str, data: SizedBuffer, level: int, algo: str, can_inline: bool):
         super().__init__(datatype, data, can_inline)
         self.level = level
         self.algorithm = algo
+
     def __repr__(self):
-        return  "LevelCompressed(%s: %i bytes as %s/%i)" % (self.datatype, len(self.data), self.algorithm, self.level)
+        return f"LevelCompressed({self.datatype}: {len(self.data)} bytes as {self.algorithm}/{self.level}"
 
 
 class LargeStructure:
-    def __init__(self, datatype, data):
+    __slots__ = ("datatype", "data")
+
+    def __init__(self, datatype: str, data: Sized):
         self.datatype = datatype
         self.data = data
+
     def __len__(self):
         return len(self.data)
+
     def __repr__(self):
-        return  "LargeStructure(%s: %i bytes)" % (self.datatype, len(self.data))
+        return f"LargeStructure({self.datatype}: {len(self.data)} bytes)"
+
 
 class Compressible(LargeStructure):
-    #wrapper for data that should be compressed at some point,
-    #to use this class, you must override compress()
+    __slots__ = ()
+
+    # wrapper for data that should be compressed at some point,
+    # to use this class, you must override compress()
+
     def __repr__(self):
-        return  "Compressible(%s: %i bytes)" % (self.datatype, len(self.data))
+        return f"Compressible({self.datatype}: {len(self.data)} bytes)"
+
     def compress(self):
-        raise Exception("compress() not defined on %s" % self)
+        raise NotImplementedError(f"compress() function is not defined on {self} ({type(self)})")
 
 
-def compressed_wrapper(datatype, data, level=5, zlib=False, lz4=False, lzo=False, brotli=False, none=False, can_inline=True):
+def compressed_wrapper(datatype, data, level=5, can_inline=True, **kwargs) -> Compressed:
     size = len(data)
-    if size>MAX_SIZE:
-        sizemb = size//1024//1024
-        maxmb = MAX_SIZE//1024//1024
-        raise Exception("uncompressed data is too large: %iMB, limit is %iMB" % (sizemb, maxmb))
-    if lz4 and use("lz4"):
-        algo = "lz4"
-    elif lzo and use("lzo"):
-        algo = "lzo"
-    elif brotli and use("brotli"):
-        algo = "brotli"
-    elif zlib and use("zlib"):
-        algo = "zlib"
-    elif none and use("none"):
-        algo = "none"
-    else:
-        raise InvalidCompressionException("no compressors available")
+
+    def no() -> Compressed:
+        return Compressed(f"raw {datatype}", data, can_inline=can_inline)
+
+    if size <= MIN_COMPRESS_SIZE:
+        # don't bother
+        return no()
+    if size > MAX_DECOMPRESSED_SIZE:
+        sizemb = size // 1024 // 1024
+        maxmb = MAX_DECOMPRESSED_SIZE // 1024 // 1024
+        raise ValueError(f"uncompressed data is too large: {sizemb}MB, limit is {maxmb}MB")
+    try:
+        algo = next(x for x in PERFORMANCE_COMPRESSION if kwargs.get(x) and x in COMPRESSION)
+    except StopIteration:
+        return no()
+        # raise InvalidCompressionException("no compressors available")
+    # should use a smarter selection of algo based on datatype
+    # ie: 'text' -> brotli
     c = COMPRESSION[algo]
     cl, cdata = c.compress(data, level)
+    min_saving = int(kwargs.get("min_saving", 0))
+    if len(cdata) >= size + min_saving:
+        return no()
     return LevelCompressed(datatype, cdata, cl, algo, can_inline=can_inline)
 
 
@@ -220,40 +258,58 @@ class InvalidCompressionException(Exception):
     pass
 
 
-def get_compression_type(level) -> str:
+def get_compression_type(level: int) -> str:
+    from xpra.net.protocol.header import LZ4_FLAG, BROTLI_FLAG, ZSTD_FLAG
     if level & LZ4_FLAG:
         return "lz4"
-    if level & LZO_FLAG:
-        return "lzo"
+    if level & ZSTD_FLAG:
+        return "zstd"
     if level & BROTLI_FLAG:
         return "brotli"
     return "zlib"
 
 
-def decompress(data, level):
-    #log.info("decompress(%s bytes, %s) type=%s", len(data), get_compression_type(level))
+def compressors_from_header_flags(level: int) -> tuple[str, ...]:
+    """
+    The compressors that the compression level field of a packet header shows the peer is using.
+    """
+    from xpra.net.protocol.header import LZ4_FLAG, BROTLI_FLAG, ZSTD_FLAG
+    flags = {
+        "lz4": LZ4_FLAG,
+        "brotli": BROTLI_FLAG,
+        "zstd": ZSTD_FLAG,
+    }
+    return tuple(name for name, flag in flags.items() if level & flag)
+
+
+def decompress(data: SizedBuffer, level: int, max_size: int = MAX_DECOMPRESSED_SIZE) -> SizedBuffer:
+    from xpra.net.protocol.header import LZ4_FLAG, BROTLI_FLAG, ZSTD_FLAG
     if level & LZ4_FLAG:
         algo = "lz4"
-    elif level & LZO_FLAG:
-        algo = "lzo"
+    elif level & ZSTD_FLAG:
+        algo = "zstd"
     elif level & BROTLI_FLAG:
         algo = "brotli"
     else:
         algo = "zlib"
-    return decompress_by_name(data, algo)
+    return decompress_by_name(data, algo, max_size)
 
-def decompress_by_name(data, algo):
+
+def decompress_by_name(data: SizedBuffer, algo: str, max_size: int = MAX_DECOMPRESSED_SIZE) -> SizedBuffer:
     c = COMPRESSION.get(algo)
     if c is None:
-        raise InvalidCompressionException("%s is not available" % algo)
-    return c.decompress(data)
+        raise InvalidCompressionException(f"{algo} is not available")
+    return c.decompress(data, max_size)
 
 
-def main(): # pragma: no cover
-    from xpra.util import print_nested_dict
+def main() -> int:  # pragma: no cover
+    # pylint: disable=import-outside-toplevel
+    from xpra.util.str_fn import print_nested_dict
     from xpra.platform import program_context
     with program_context("Compression", "Compression Info"):
+        init_all()
         print_nested_dict(get_compression_caps())
+    return 0
 
 
 if __name__ == "__main__":  # pragma: no cover

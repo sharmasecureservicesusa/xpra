@@ -5,20 +5,27 @@
 # This subprocess.Popen code was found here:
 # https://stackoverflow.com/questions/29566330/
 
-#@PydevCodeAnalysisIgnore
-#pylint: disable=unused-argument
+# pylint: disable=unused-argument
 
 import os
 import subprocess
-import ctypes
+from ctypes import (
+    get_last_error, WinError, WinDLL,  # @UnresolvedImport
+    Structure, POINTER, sizeof,
+)
 from ctypes import wintypes
+from ctypes.wintypes import BYTE, BOOL, WORD, DWORD, LPWSTR, LPCWSTR, LPVOID   # @UnresolvedImport
 
-kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
-advapi32 = ctypes.WinDLL('advapi32', use_last_error=True)
+from xpra.util.cfunc import makefunc
+from xpra.log import Logger
+log = Logger("win32")
+
+kernel32 = WinDLL('kernel32', use_last_error=True)
+advapi32 = WinDLL('advapi32', use_last_error=True)
 
 ERROR_INVALID_HANDLE = 0x0006
 INVALID_HANDLE_VALUE = wintypes.HANDLE(-1).value
-INVALID_DWORD_VALUE = wintypes.DWORD(-1).value
+INVALID_DWORD_VALUE = DWORD(-1).value
 
 DEBUG_PROCESS                    = 0x00000001
 DEBUG_ONLY_THIS_PROCESS          = 0x00000002
@@ -61,15 +68,12 @@ SW_MINIMIZE        = 6
 SW_SHOWMINNOACTIVE = 7
 SW_SHOWNA          = 8
 SW_RESTORE         = 9
-SW_SHOWDEFAULT     = 10 # ~STARTUPINFO
+SW_SHOWDEFAULT     = 10  #  ~STARTUPINFO
 SW_FORCEMINIMIZE   = 11
 
 LOGON_WITH_PROFILE        = 0x00000001
 LOGON_NETCREDENTIALS_ONLY = 0x00000002
 
-STD_INPUT_HANDLE  = wintypes.DWORD(-10).value
-STD_OUTPUT_HANDLE = wintypes.DWORD(-11).value
-STD_ERROR_HANDLE  = wintypes.DWORD(-12).value
 
 class HANDLE(wintypes.HANDLE):
     __slots__ = 'closed',
@@ -77,7 +81,7 @@ class HANDLE(wintypes.HANDLE):
     def __int__(self):
         return self.value or 0
 
-    def Detach(self):
+    def Detach(self) -> int:
         if not getattr(self, 'closed', False):
             self.closed = True
             value = int(self)
@@ -85,7 +89,7 @@ class HANDLE(wintypes.HANDLE):
             return value
         raise ValueError("already closed")
 
-    def Close(self, CloseHandle=kernel32.CloseHandle):
+    def Close(self, CloseHandle=kernel32.CloseHandle) -> None:
         if self and not getattr(self, 'closed', False):
             CloseHandle(self.Detach())
 
@@ -94,14 +98,17 @@ class HANDLE(wintypes.HANDLE):
     def __repr__(self):
         return "%s(%d)" % (self.__class__.__name__, int(self))
 
-class PROCESS_INFORMATION(ctypes.Structure):
+
+class PROCESS_INFORMATION(Structure):
     """https://msdn.microsoft.com/en-us/library/ms684873"""
     __slots__ = '_cached_hProcess', '_cached_hThread'
 
-    _fields_ = (('_hProcess',   HANDLE),
-                ('_hThread',    HANDLE),
-                ('dwProcessId', wintypes.DWORD),
-                ('dwThreadId',  wintypes.DWORD))
+    _fields_ = (
+        ('_hProcess', HANDLE),
+        ('_hThread', HANDLE),
+        ('dwProcessId', DWORD),
+        ('dwThreadId', DWORD),
+    )
 
     @property
     def hProcess(self):
@@ -121,80 +128,106 @@ class PROCESS_INFORMATION(ctypes.Structure):
         finally:
             self.hThread.Close()
 
-LPPROCESS_INFORMATION = ctypes.POINTER(PROCESS_INFORMATION)
 
-LPBYTE = ctypes.POINTER(wintypes.BYTE)
+LPPROCESS_INFORMATION = POINTER(PROCESS_INFORMATION)
 
-class STARTUPINFO(ctypes.Structure):
+LPBYTE = POINTER(BYTE)
+
+
+class STARTUPINFO(Structure):
     """https://msdn.microsoft.com/en-us/library/ms686331"""
-    _fields_ = (('cb',              wintypes.DWORD),
-                ('lpReserved',      wintypes.LPWSTR),
-                ('lpDesktop',       wintypes.LPWSTR),
-                ('lpTitle',         wintypes.LPWSTR),
-                ('dwX',             wintypes.DWORD),
-                ('dwY',             wintypes.DWORD),
-                ('dwXSize',         wintypes.DWORD),
-                ('dwYSize',         wintypes.DWORD),
-                ('dwXCountChars',   wintypes.DWORD),
-                ('dwYCountChars',   wintypes.DWORD),
-                ('dwFillAttribute', wintypes.DWORD),
-                ('dwFlags',         wintypes.DWORD),
-                ('wShowWindow',     wintypes.WORD),
-                ('cbReserved2',     wintypes.WORD),
-                ('lpReserved2',     LPBYTE),
-                ('hStdInput',       wintypes.HANDLE),
-                ('hStdOutput',      wintypes.HANDLE),
-                ('hStdError',       wintypes.HANDLE))
+    __slots__ = ()
+    _fields_ = (
+        ('cb',              DWORD),
+        ('lpReserved',      LPWSTR),
+        ('lpDesktop',       LPWSTR),
+        ('lpTitle',         LPWSTR),
+        ('dwX',             DWORD),
+        ('dwY',             DWORD),
+        ('dwXSize',         DWORD),
+        ('dwYSize',         DWORD),
+        ('dwXCountChars',   DWORD),
+        ('dwYCountChars',   DWORD),
+        ('dwFillAttribute', DWORD),
+        ('dwFlags',         DWORD),
+        ('wShowWindow',     WORD),
+        ('cbReserved2',     WORD),
+        ('lpReserved2',     LPBYTE),
+        ('hStdInput',       HANDLE),
+        ('hStdOutput',      HANDLE),
+        ('hStdError',       HANDLE),
+    )
 
     def __init__(self, **kwds):
-        self.cb = ctypes.sizeof(self)
+        self.cb = sizeof(self)
         super().__init__(**kwds)
 
-class PROC_THREAD_ATTRIBUTE_LIST(ctypes.Structure):
-    pass
+    def __repr__(self):
+        return "<STARTUPINFO>"
 
-PPROC_THREAD_ATTRIBUTE_LIST = ctypes.POINTER(PROC_THREAD_ATTRIBUTE_LIST)
+
+class PROC_THREAD_ATTRIBUTE_LIST(Structure):
+    __slots__ = ()
+
+
+PPROC_THREAD_ATTRIBUTE_LIST = POINTER(PROC_THREAD_ATTRIBUTE_LIST)
+
 
 class STARTUPINFOEX(STARTUPINFO):
-    _fields_ = (('lpAttributeList', PPROC_THREAD_ATTRIBUTE_LIST),)
+    __slots__ = ()
+    _fields_ = (
+        ('lpAttributelist', PPROC_THREAD_ATTRIBUTE_LIST),
+    )
 
-LPSTARTUPINFO = ctypes.POINTER(STARTUPINFO)
-LPSTARTUPINFOEX = ctypes.POINTER(STARTUPINFOEX)
 
-class SECURITY_ATTRIBUTES(ctypes.Structure):
-    _fields_ = (('nLength',              wintypes.DWORD),
-                ('lpSecurityDescriptor', wintypes.LPVOID),
-                ('bInheritHandle',       wintypes.BOOL))
+LPSTARTUPINFO = POINTER(STARTUPINFO)
+LPSTARTUPINFOEX = POINTER(STARTUPINFOEX)
+
+
+class SECURITY_ATTRIBUTES(Structure):
+    __slots__ = ()
+    _fields_ = (
+        ('nLength',              DWORD),
+        ('lpSecurityDescriptor', LPVOID),
+        ('bInheritHandle',       BOOL),
+    )
+
     def __init__(self, **kwds):
-        self.nLength = ctypes.sizeof(self)
+        self.nLength = sizeof(self)
         super().__init__(**kwds)
 
-LPSECURITY_ATTRIBUTES = ctypes.POINTER(SECURITY_ATTRIBUTES)
+
+LPSECURITY_ATTRIBUTES = POINTER(SECURITY_ATTRIBUTES)
+
 
 class HANDLE_IHV(HANDLE):
     pass
 
-class DWORD_IDV(wintypes.DWORD):
+
+class DWORD_IDV(DWORD):
     pass
+
 
 def _check_ihv(result, func, args):
     if result.value == INVALID_HANDLE_VALUE:
-        raise ctypes.WinError(ctypes.get_last_error())
+        raise WinError(get_last_error())
     return result.value
+
 
 def _check_idv(result, func, args):
     if result.value == INVALID_DWORD_VALUE:
-        raise ctypes.WinError(ctypes.get_last_error())
+        raise WinError(get_last_error())
     return result.value
+
 
 def _check_bool(result, func, args):
     if not result:
-        raise ctypes.WinError(ctypes.get_last_error())
+        raise WinError(get_last_error())
     return args
 
-def WIN(func, restype, *argtypes):
-    func.restype = restype
-    func.argtypes = argtypes
+
+def WIN(func, restype, *argtypes) -> None:
+    makefunc(func, argtypes, restype)
     if issubclass(restype, HANDLE_IHV):
         func.errcheck = _check_ihv
     elif issubclass(restype, DWORD_IDV):
@@ -203,78 +236,82 @@ def WIN(func, restype, *argtypes):
         func.errcheck = _check_bool
 
 # https://msdn.microsoft.com/en-us/library/ms724211
-WIN(kernel32.CloseHandle, wintypes.BOOL,
-    wintypes.HANDLE,) # _In_ HANDLE hObject
+
+
+WIN(kernel32.CloseHandle, BOOL, HANDLE)  # _In_ HANDLE hObject
+
 
 # https://msdn.microsoft.com/en-us/library/ms685086
-WIN(kernel32.ResumeThread, DWORD_IDV,
-    wintypes.HANDLE,) # _In_ hThread
+WIN(kernel32.ResumeThread, DWORD_IDV,HANDLE)  # _In_ hThread
 
 # https://msdn.microsoft.com/en-us/library/ms682425
-WIN(kernel32.CreateProcessW, wintypes.BOOL,
-    wintypes.LPCWSTR,       # _In_opt_    lpApplicationName
-    wintypes.LPWSTR,        # _Inout_opt_ lpCommandLine
+WIN(kernel32.CreateProcessW, BOOL,
+    LPCWSTR,       # _In_opt_    lpApplicationName
+    LPWSTR,        # _Inout_opt_ lpCommandLine
     LPSECURITY_ATTRIBUTES,  # _In_opt_    lpProcessAttributes
     LPSECURITY_ATTRIBUTES,  # _In_opt_    lpThreadAttributes
-    wintypes.BOOL,          # _In_        bInheritHandles
-    wintypes.DWORD,         # _In_        dwCreationFlags
-    wintypes.LPCWSTR,       # _In_opt_    lpEnvironment
-    wintypes.LPCWSTR,       # _In_opt_    lpCurrentDirectory
+    BOOL,          # _In_        bInheritHandles
+    DWORD,         # _In_        dwCreationFlags
+    LPCWSTR,       # _In_opt_    lpEnvironment
+    LPCWSTR,       # _In_opt_    lpCurrentDirectory
     LPSTARTUPINFO,          # _In_        lpStartupInfo
     LPPROCESS_INFORMATION)  # _Out_       lpProcessInformation
 
 # https://msdn.microsoft.com/en-us/library/ms682429
-WIN(advapi32.CreateProcessAsUserW, wintypes.BOOL,
-    wintypes.HANDLE,        # _In_opt_    hToken
-    wintypes.LPCWSTR,       # _In_opt_    lpApplicationName
-    wintypes.LPWSTR,        # _Inout_opt_ lpCommandLine
+WIN(advapi32.CreateProcessAsUserW, BOOL,
+    HANDLE,        # _In_opt_    hToken
+    LPCWSTR,       # _In_opt_    lpApplicationName
+    LPWSTR,        # _Inout_opt_ lpCommandLine
     LPSECURITY_ATTRIBUTES,  # _In_opt_    lpProcessAttributes
     LPSECURITY_ATTRIBUTES,  # _In_opt_    lpThreadAttributes
-    wintypes.BOOL,          # _In_        bInheritHandles
-    wintypes.DWORD,         # _In_        dwCreationFlags
-    wintypes.LPCWSTR,       # _In_opt_    lpEnvironment
-    wintypes.LPCWSTR,       # _In_opt_    lpCurrentDirectory
+    BOOL,          # _In_        bInheritHandles
+    DWORD,         # _In_        dwCreationFlags
+    LPCWSTR,       # _In_opt_    lpEnvironment
+    LPCWSTR,       # _In_opt_    lpCurrentDirectory
     LPSTARTUPINFO,          # _In_        lpStartupInfo
     LPPROCESS_INFORMATION)  # _Out_       lpProcessInformation
 
 # https://msdn.microsoft.com/en-us/library/ms682434
-WIN(advapi32.CreateProcessWithTokenW, wintypes.BOOL,
-    wintypes.HANDLE,        # _In_        hToken
-    wintypes.DWORD,         # _In_        dwLogonFlags
-    wintypes.LPCWSTR,       # _In_opt_    lpApplicationName
-    wintypes.LPWSTR,        # _Inout_opt_ lpCommandLine
-    wintypes.DWORD,         # _In_        dwCreationFlags
-    wintypes.LPCWSTR,       # _In_opt_    lpEnvironment
-    wintypes.LPCWSTR,       # _In_opt_    lpCurrentDirectory
+WIN(advapi32.CreateProcessWithTokenW, BOOL,
+    HANDLE,        # _In_        hToken
+    DWORD,         # _In_        dwLogonFlags
+    LPCWSTR,       # _In_opt_    lpApplicationName
+    LPWSTR,        # _Inout_opt_ lpCommandLine
+    DWORD,         # _In_        dwCreationFlags
+    LPCWSTR,       # _In_opt_    lpEnvironment
+    LPCWSTR,       # _In_opt_    lpCurrentDirectory
     LPSTARTUPINFO,          # _In_        lpStartupInfo
     LPPROCESS_INFORMATION)  # _Out_       lpProcessInformation
 
 # https://msdn.microsoft.com/en-us/library/ms682431
-WIN(advapi32.CreateProcessWithLogonW, wintypes.BOOL,
-    wintypes.LPCWSTR,       # _In_        lpUsername
-    wintypes.LPCWSTR,       # _In_opt_    lpDomain
-    wintypes.LPCWSTR,       # _In_        lpPassword
-    wintypes.DWORD,         # _In_        dwLogonFlags
-    wintypes.LPCWSTR,       # _In_opt_    lpApplicationName
-    wintypes.LPWSTR,        # _Inout_opt_ lpCommandLine
-    wintypes.DWORD,         # _In_        dwCreationFlags
-    wintypes.LPCWSTR,       # _In_opt_    lpEnvironment
-    wintypes.LPCWSTR,       # _In_opt_    lpCurrentDirectory
+WIN(advapi32.CreateProcessWithLogonW, BOOL,
+    LPCWSTR,       # _In_        lpUsername
+    LPCWSTR,       # _In_opt_    lpDomain
+    LPCWSTR,       # _In_        lpPassword
+    DWORD,         # _In_        dwLogonFlags
+    LPCWSTR,       # _In_opt_    lpApplicationName
+    LPWSTR,        # _Inout_opt_ lpCommandLine
+    DWORD,         # _In_        dwCreationFlags
+    LPCWSTR,       # _In_opt_    lpEnvironment
+    LPCWSTR,       # _In_opt_    lpCurrentDirectory
     LPSTARTUPINFO,          # _In_        lpStartupInfo
     LPPROCESS_INFORMATION)  # _Out_       lpProcessInformation
 
 
 CREATION_TYPE_NORMAL = 0
-CREATION_TYPE_LOGON  = 1
-CREATION_TYPE_TOKEN  = 2
-CREATION_TYPE_USER   = 3
+CREATION_TYPE_LOGON = 1
+CREATION_TYPE_TOKEN = 2
+CREATION_TYPE_USER = 3
+
 
 class CREATIONINFO:
-    __slots__ = ('dwCreationType',
+    __slots__ = (
+        'dwCreationType',
         'lpApplicationName', 'lpCommandLine', 'bUseShell',
         'lpProcessAttributes', 'lpThreadAttributes', 'bInheritHandles',
         'dwCreationFlags', 'lpEnvironment', 'lpCurrentDirectory',
-        'hToken', 'lpUsername', 'lpDomain', 'lpPassword', 'dwLogonFlags')
+        'hToken', 'lpUsername', 'lpDomain', 'lpPassword', 'dwLogonFlags',
+    )
 
     def __init__(self, dwCreationType=CREATION_TYPE_NORMAL,
                  lpApplicationName=None, lpCommandLine=None, bUseShell=False,
@@ -298,25 +335,31 @@ class CREATIONINFO:
         self.lpPassword = lpPassword
         self.dwLogonFlags = dwLogonFlags
 
+    def __repr__(self):
+        return "<CREATIONINFO>"
+
+
 def create_environment(environ):
+    log("create_environment(%r)", environ)
     if environ is not None:
         items = ['%s=%s' % (k, environ[k]) for k in sorted(environ)]
-        buf = '\x00'.join(items)
-        length = len(buf) + 2 if buf else 1
-        return ctypes.create_unicode_buffer(buf, length)
+        return '\x00'.join(items)
+    return None
+
 
 def create_process(commandline=None, creationinfo=None, startupinfo=None):
+    log("create_process%s", (commandline, creationinfo, startupinfo))
     if creationinfo is None:
         creationinfo = CREATIONINFO()
 
     if startupinfo is None:
         startupinfo = STARTUPINFO()
-    elif isinstance(startupinfo, subprocess.STARTUPINFO):
+    elif isinstance(startupinfo, subprocess.STARTUPINFO):  # @UndefinedVariable
         startupinfo = STARTUPINFO(dwFlags=startupinfo.dwFlags,
-                        hStdInput=startupinfo.hStdInput,
-                        hStdOutput=startupinfo.hStdOutput,
-                        hStdError=startupinfo.hStdError,
-                        wShowWindow=startupinfo.wShowWindow)
+                                  hStdInput=startupinfo.hStdInput,
+                                  hStdOutput=startupinfo.hStdOutput,
+                                  hStdError=startupinfo.hStdError,
+                                  wShowWindow=startupinfo.wShowWindow)
 
     si, ci, pi = startupinfo, creationinfo, PROCESS_INFORMATION()
 
@@ -327,55 +370,58 @@ def create_process(commandline=None, creationinfo=None, startupinfo=None):
         if ci.bUseShell:
             si.dwFlags |= STARTF_USESHOWWINDOW
             si.wShowWindow = SW_HIDE
-            comspec = os.environ.get("ComSpec", os.path.join(
-                        os.environ["SystemRoot"], "System32", "cmd.exe"))
-            commandline = '"{}" /c "{}"'.format(comspec, commandline)
-        commandline = ctypes.create_unicode_buffer(commandline)
+            comspec = os.environ.get("ComSpec", os.path.join(os.environ["SystemRoot"], "System32", "cmd.exe"))
+            commandline = f'"{comspec}" /c "{commandline}"'
+        log(f"{commandline=!r}")
 
     dwCreationFlags = ci.dwCreationFlags | CREATE_UNICODE_ENVIRONMENT
     lpEnvironment = create_environment(ci.lpEnvironment)
 
-    if (dwCreationFlags & DETACHED_PROCESS and
-       ((dwCreationFlags & CREATE_NEW_CONSOLE) or
-        (ci.dwCreationType == CREATION_TYPE_LOGON) or
-        (ci.dwCreationType == CREATION_TYPE_TOKEN))):
+    if dwCreationFlags & DETACHED_PROCESS and any((
+            dwCreationFlags & CREATE_NEW_CONSOLE,
+            ci.dwCreationType == CREATION_TYPE_LOGON,
+            ci.dwCreationType == CREATION_TYPE_TOKEN,
+    )):
         raise RuntimeError('DETACHED_PROCESS is incompatible with '
                            'CREATE_NEW_CONSOLE, which is implied for '
                            'the logon and token creation types')
-
     if ci.dwCreationType == CREATION_TYPE_NORMAL:
-
-        kernel32.CreateProcessW(
+        args = (
             ci.lpApplicationName, commandline,
             ci.lpProcessAttributes, ci.lpThreadAttributes, ci.bInheritHandles,
             dwCreationFlags, lpEnvironment, ci.lpCurrentDirectory,
-            ctypes.byref(si), ctypes.byref(pi))
-
+            si, pi,
+        )
+        log("CreateProcessW%s", args)
+        kernel32.CreateProcessW(*args)
     elif ci.dwCreationType == CREATION_TYPE_LOGON:
-
-        advapi32.CreateProcessWithLogonW(
+        args = (
             ci.lpUsername, ci.lpDomain, ci.lpPassword, ci.dwLogonFlags,
             ci.lpApplicationName, commandline,
             dwCreationFlags, lpEnvironment, ci.lpCurrentDirectory,
-            ctypes.byref(si), ctypes.byref(pi))
-
+            si, pi,
+        )
+        log("CreateProcessWithLogonW%s", args)
+        advapi32.CreateProcessWithLogonW(*args)
     elif ci.dwCreationType == CREATION_TYPE_TOKEN:
-
-        advapi32.CreateProcessWithTokenW(
-            ci.hToken, ci.dwLogonFlags,
+        args = (
+            int(ci.hToken), ci.dwLogonFlags,
             ci.lpApplicationName, commandline,
             dwCreationFlags, lpEnvironment, ci.lpCurrentDirectory,
-            ctypes.byref(si), ctypes.byref(pi))
-
+            si, pi,
+        )
+        log("CreateProcessWithTokenW%s", args)
+        advapi32.CreateProcessWithTokenW(*args)
     elif ci.dwCreationType == CREATION_TYPE_USER:
-
-        advapi32.CreateProcessAsUserW(
-            ci.hToken,
+        args = (
+            int(ci.hToken),
             ci.lpApplicationName, commandline,
             ci.lpProcessAttributes, ci.lpThreadAttributes, ci.bInheritHandles,
             dwCreationFlags, lpEnvironment, ci.lpCurrentDirectory,
-            ctypes.byref(si), ctypes.byref(pi))
-
+            si, pi,
+        )
+        log("CreateProcessAsUserW%s", args)
+        advapi32.CreateProcessAsUserW(*args)
     else:
         raise ValueError('invalid process creation type')
 
@@ -391,21 +437,22 @@ class Popen(subprocess.Popen):
         super().__init__(*args, **kwds)
 
     def _execute_child(self, args, executable, preexec_fn, close_fds,
-                       pass_fds, cwd, env, startupinfo, creationflags,
-                       shell, p2cread, p2cwrite, c2pread, c2pwrite, errread,
-                       errwrite, restore_signals, start_new_session):
+                       pass_fds, cwd, env,
+                       startupinfo, creationflags, shell,
+                       p2cread, p2cwrite,
+                       c2pread, c2pwrite,
+                       errread, errwrite,
+                       *_extra_args):
         """Execute program (MS Windows version)"""
         assert not pass_fds, "pass_fds not supported on Windows."
-        commandline = (args if isinstance(args, str) else
-                       subprocess.list2cmdline(args))
+        commandline = args if isinstance(args, str) else subprocess.list2cmdline(args)
         self._common_execute_child(executable, commandline, shell,
-                close_fds, creationflags, env, cwd,
-                startupinfo, p2cread, c2pwrite, errwrite)
+                                   close_fds, creationflags, env, cwd,
+                                   startupinfo, p2cread, c2pwrite, errwrite)
 
     def _common_execute_child(self, executable, commandline, shell,
                               close_fds, creationflags, env, cwd,
-                              startupinfo, p2cread, c2pwrite, errwrite,
-                              to_close=()):
+                              startupinfo, p2cread, c2pwrite, errwrite):
 
         ci = self._creationinfo
         if executable is not None:
@@ -430,9 +477,9 @@ class Popen(subprocess.Popen):
         default = -1
         if default not in (p2cread, c2pwrite, errwrite):
             si.dwFlags |= STARTF_USESTDHANDLES
-            si.hStdInput  = int( p2cread)
+            si.hStdInput = int(p2cread)
             si.hStdOutput = int(c2pwrite)
-            si.hStdError  = int(errwrite)
+            si.hStdError = int(errwrite)
 
         try:
             pi = create_process(creationinfo=ci, startupinfo=si)
@@ -444,7 +491,7 @@ class Popen(subprocess.Popen):
             if errwrite != -1:
                 errwrite.Close()
             if hasattr(self, '_devnull'):
-                os.close(self._devnull)  #pylint: disable=no-member
+                os.close(self._devnull)   # pylint: disable=no-member
 
         if not ci.dwCreationFlags & CREATE_SUSPENDED:
             self._child_started = True
@@ -457,7 +504,7 @@ class Popen(subprocess.Popen):
         if self._child_started:
             pi.hThread.Close()
 
-    def start(self):
+    def start(self) -> None:
         if self._child_started:
             raise RuntimeError("processes can only be started once")
         hThread = self._processinfo.hThread
@@ -481,4 +528,4 @@ class Popen(subprocess.Popen):
             finally:
                 if hasattr(self, '_handle'):
                     self.terminate()
-        super().__del__()        #pylint: disable=no-member
+        super().__del__()         # pylint: disable=no-member

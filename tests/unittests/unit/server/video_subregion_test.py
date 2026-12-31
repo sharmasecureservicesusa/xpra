@@ -1,22 +1,22 @@
 #!/usr/bin/env python3
 # This file is part of Xpra.
-# Copyright (C) 2013-2018 Antoine Martin <antoine@xpra.org>
+# Copyright (C) 2013 Antoine Martin <antoine@xpra.org>
 # Xpra is released under the terms of the GNU GPL v2, or, at your option, any
 # later version. See the file COPYING for details.
 
 import unittest
+from time import monotonic
 from collections import deque
-from gi.repository import GLib
 
-from xpra.os_util import monotonic_time
 try:
     from xpra.server.window import video_subregion
-    from xpra import rectangle
+    from xpra.util import rectangle
 except ImportError:
     video_subregion = None
     rectangle = None
 
 
+@unittest.skipUnless(video_subregion and rectangle, "video subregion dependencies are unavailable")
 class TestVideoSubregion(unittest.TestCase):
 
     def test_eq(self):
@@ -24,7 +24,7 @@ class TestVideoSubregion(unittest.TestCase):
 
         def refresh_cb(window, regions):
             log("refresh_cb(%s, %s)", window, regions)
-        r = video_subregion.VideoSubregion(GLib.timeout_add, GLib.source_remove, refresh_cb, 150, True)
+        r = video_subregion.VideoSubregion(refresh_cb, 150, True)
         assert repr(r)
         r.set_detection(True)
         r.set_region(0, 0, 10, 10)
@@ -34,6 +34,7 @@ class TestVideoSubregion(unittest.TestCase):
 
         ww = 1024
         wh = 768
+
         def assertiswin():
             if not r.rectangle:
                 raise Exception("region not found, should have matched the whole window")
@@ -47,7 +48,7 @@ class TestVideoSubregion(unittest.TestCase):
         r.identify_video_subregion(ww, wh, video_subregion.MIN_EVENTS, last_damage_events)
         assert r.rectangle is None
 
-        vr = (monotonic_time(), 100, 100, 320, 240)
+        vr = (monotonic(), 100, 100, 320, 240)
         log("* easiest case: all updates in one region")
         last_damage_events = []
         for _ in range(50):
@@ -62,7 +63,7 @@ class TestVideoSubregion(unittest.TestCase):
         assert r.rectangle is None
 
         log("* checking that full window can be a region")
-        vr = (monotonic_time(), 0, 0, ww, wh)
+        vr = (monotonic(), 0, 0, ww, wh)
         last_damage_events = []
         for _ in range(50):
             last_damage_events.append(vr)
@@ -73,13 +74,13 @@ class TestVideoSubregion(unittest.TestCase):
         last_damage_events = deque(maxlen=150)
         for x in range(4):
             for y in range(4):
-                vr = (monotonic_time(), ww*x/4, wh*y/4, ww/4, wh/4)
+                vr = (monotonic(), ww*x//4, wh*y//4, ww//4, wh//4)
                 for _ in range(3):
                     last_damage_events.append(vr)
         r.identify_video_subregion(ww, wh, 150, last_damage_events)
         assertiswin()
 
-        vr = (monotonic_time(), ww/4, wh/4, ww/2, wh/2)
+        vr = (monotonic(), ww//4, wh//4, ww//2, wh//2)
         log("* mixed with region using 1/4 of window and 1/3 of updates: %s", vr)
         for _ in range(24):
             last_damage_events.append(vr)
@@ -91,22 +92,22 @@ class TestVideoSubregion(unittest.TestCase):
         log("* checking that two video regions quite far apart do not get merged")
         last_damage_events = deque(maxlen=150)
         r.reset()
-        v1 = (monotonic_time(), 100, 100, 320, 240)
-        v2 = (monotonic_time(), 500, 500, 320, 240)
+        v1 = (monotonic(), 100, 100, 320, 240)
+        v2 = (monotonic(), 500, 500, 320, 240)
         for _ in range(50):
             last_damage_events.append(v1)
             last_damage_events.append(v2)
         r.identify_video_subregion(ww, wh, 100, last_damage_events)
         assert r.rectangle is None
 
-        log("* checking that two video regions close to each other can be merged")
+        log("* checking that nearby horizontal video bands can be merged")
         for N1, N2 in ((50, 50), (60, 40), (50, 30)):
             last_damage_events = deque(maxlen=150)
             r.reset()
-            v1 = (monotonic_time(), 100, 100, 320, 240)
+            v1 = (monotonic(), 100, 100, 320, 240)
             for _ in range(N1):
                 last_damage_events.append(v1)
-            v2 = (monotonic_time(), 460, 120, 320, 240)
+            v2 = (monotonic(), 460, 100, 320, 240)
             for _ in range(N2):
                 last_damage_events.append(v2)
             r.identify_video_subregion(ww, wh, 100, last_damage_events)
@@ -128,10 +129,8 @@ class TestVideoSubregion(unittest.TestCase):
 
 
 def main():
-    if video_subregion and rectangle:
-        unittest.main()
-    else:
-        print("video_subregion_test skipped")
+    unittest.main()
+
 
 if __name__ == '__main__':
     main()

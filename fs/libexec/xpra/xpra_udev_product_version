@@ -1,0 +1,16 @@
+#!/bin/bash
+# This file is part of Xpra.
+# Copyright (C) 2017 Antoine Martin <antoine@xpra.org>
+# Xpra is released under the terms of the GNU GPL v2, or, at your option, any
+# later version. See the file COPYING for details.
+
+input=$(dirname -- "$DEVPATH")
+# ie: input=/devices/virtual/input/input87
+IFS= read -r version < "/sys${input}/id/version" || exit 1
+
+# The kernel exposes the 16-bit input version as a hexadecimal number.
+case "$version" in
+    ""|*[!0-9A-Fa-f]*) exit 1 ;;
+esac
+((${#version} <= 4)) || exit 1
+printf '%d\n' "$((16#$version))"

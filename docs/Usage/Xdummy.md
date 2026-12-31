@@ -1,109 +1,278 @@
-# ![X11](https://xpra.org/icons/X11.png) Xdummy
+# Xdummy
 
-`Xdummy` is used with [seamless](./Seamless.md) servers on [posix platforms](https://github.com/Xpra-org/xpra/wiki/Platforms).
+`Xdummy` is an X11 server backend for Xpra’s [seamless](Seamless.md),
+[desktop](Desktop.md), and [monitor](Desktop.md#pick-the-desktop-style) servers on
+[POSIX platforms](https://github.com/Xpra-org/xpra/wiki/Platforms).
 
-`Xdummy` was originally developed by Karl Runge as a [script](http://www.karlrunge.com/x11vnc/Xdummy) to allow a standard X11 server to be used by non-root users with the [dummy video driver](https://github.com/Xpra-org/xf86-video-dummy)
+It was originally developed by Karl Runge as a
+[script](http://www.karlrunge.com/x11vnc/Xdummy) that lets a standard X11
+server run as a non-root user with the
+[dummy video driver](https://github.com/Xpra-org/xf86-video-dummy). Modern X11
+servers can do this without the original `LD_SO_PRELOAD` hacks, and most
+distributions now provide the required support.
 
-Since then, the X11 server gained the ability to run without those `LD_SO_PRELOAD` hacks and this is now available for most distributions.
+<div class="docs-section-heading" markdown="1">
 
+## Why use Xdummy instead of Xvfb?
 
-## Why use `Xdummy` instead of `Xvfb`?
+Xdummy provides the display features needed for high-DPI and multi-monitor
+desktop sessions.
 
-The only feature that `Xvfb` currently lacks is the ability to simulate arbitrary [DPI](../Features/DPI.md) values, this is accomplished using custom patches which are not available with the default dummy driver builds from any distribution.
+</div>
 
-This is only an issue with applications that bypass the various ways they're supposed to retrieve the DPI preferences.
+<div class="docs-grid" markdown="1">
+<section class="docs-card" markdown="1">
 
-The downside of using `Xdummy` is its incomplete `RandR` support: the resolutions have to be pre-defined before starting the virtual display, whereas `Xvfb` now supports adding new resolutions at runtime. Therefore, Xvfb provides better screen resolution matching.
+### Arbitrary DPI
 
+`Xvfb` cannot simulate arbitrary [DPI](../Features/DPI.md) values. This can
+affect application geometry and font rendering.
+
+</section>
+
+<section class="docs-card" markdown="1">
+
+### Dynamic monitors
+
+Xdummy can add or remove virtual monitors at runtime. This is required by
+[monitor mode](Desktop.md#pick-the-desktop-style), the multi-monitor version of desktop
+mode.
+
+</section>
+</div>
+
+<div class="docs-section-heading" markdown="1">
 
 ## Usage
-<details>
-  <summary>Xdummy standlone</summary>
-  
-You can start a new display using the dummy driver without needing any special privileges (no root, no suid), you should specify your own log and config files:
+
+Use Xdummy directly for a standalone display, or configure Xpra to use it as
+the `xvfb` backend.
+
+</div>
+
+<div class="docs-grid" markdown="1">
+<section class="docs-card docs-card-wide" markdown="1">
+
+### Run Xdummy standalone
+
+Start a display with the dummy driver without root or setuid privileges. Use
+your own log and configuration files:
+
 ```shell
 Xorg -noreset +extension GLX +extension RANDR +extension RENDER \
      -logfile ./10.log -config /etc/xpra/xorg.conf :10
 ```
-You can find a sample configuration file for dummy here: [xorg.conf](../../fs/etc/xpra/xorg.conf).
-It contains many of the most common resolutions you are likely to need, including those found on phones and tablets. 
-However if your client uses unusual resolutions, for instance multiple screens of differing sizes, you may want to add new `Modelines` to match your specific resolution.
-</details>
-<details>
-  <summary>Xdummy with Xpra</summary>
 
-With Xpra, this may have been configured automatically for you when installing (on some distributions only).
-You choose at [build time](../Build/README.md) whether or not to use `Xdummy` using the `--with[out]-Xdummy` build switch.
+This is roughly equivalent to `Xvfb :10`. A sample dummy configuration is
+available as [xorg.conf](https://github.com/Xpra-org/xpra/tree/master/fs/etc/xpra/xorg.conf).
 
-You can also specify this virtual framebuffer alternative using the `--xvfb` command line switch or by setting the xvfb option in your `/etc/xpra/xpra.conf` config file:
+</section>
+
+<section class="docs-card" markdown="1">
+
+### Start an Xdummy display through Xpra
+
+With a distribution that supports Xdummy and Xpra 6.3 or later:
+
+```shell
+xpra xvfb :10
 ```
-xvfb=Xorg -dpi 96 -noreset -nolisten tcp \
-          +extension GLX +extension RANDR +extension RENDER \
-          -logfile ${HOME}/.xpra/Xvfb-10.log -config ${HOME}/xorg.conf
-```
-The `-noreset` option is only needed if the window manager is not the first application started on the display, for example if you use the `--start-child=` option, or if you want the display to survive once the window manager exits - generally, this is a good idea since xpra could crash and when it exits cleanly via `xpra stop` it already takes care of shutting down the X11 server.
-</details>
 
+</section>
+
+<section class="docs-card" markdown="1">
+
+### Select Xdummy as the Xpra backend
+
+Since Xpra 6.3, configure this through the GUI with `xpra configure vfb`, or
+from the command line:
+
+```shell
+xpra set xvfb Xdummy
+```
+
+This saves the setting in `~/.config/xpra/conf.d/90_configure_tool.conf`, or in
+`/etc/xpra/conf.d/90_configure_tool.conf` when running as `root`.
+
+</section>
+
+<section class="docs-card docs-card-wide" markdown="1">
+
+### Xdummy with Xpra packages
+
+Official Xpra packages normally configure Xdummy automatically. Debian and
+Ubuntu only enable it by default from Debian `trixie` and Ubuntu `resolute`
+onwards, because of distribution bugs in older releases.
+
+At [build time](../Build/README.md), select Xdummy with the
+`--with-Xdummy` or `--without-Xdummy` build switch. If a package does not
+enable it, you may still be able to [change the setting at runtime](https://github.com/Xpra-org/xpra/issues/4456#issuecomment-2572596302).
+
+</section>
+</div>
+
+<div class="docs-section-heading" markdown="1">
 
 ## Configuration
 
-### Defaults
-By default the configuration file shipped with xpra allocates 768MB of memory and defines a large number of common screen resolutions, including common sizes for double and triple display setups.
+The shipped configuration allocates 768 MB of memory and a maximum `virtual
+size` of `11520 6318`. Increase these values when using very high resolutions
+or many virtual monitors.
 
-### Modelines
-Since it is impossible to pre-define all the combinations possible, if your client resolution does not match one of the pre-defined values, you may want to add this resolution to the configuration file.
-<details>
-  <summary>adding new modelines</summary>
+</div>
 
-Use a modeline calculator like [xtiming.sf.net](http://xtiming.sourceforge.net/cgi-bin/xtiming.pl) or using a command line utility like [gtf](http://gtf.sourceforge.net/) or [cvt](http://www.uruk.org/~erich/projects/cvt/) and add the new modeline to the X11 server config (usually located in `/etc/xpra/xorg.conf` with xpra)
+<div class="docs-grid" markdown="1">
+<section class="docs-card docs-card-wide" markdown="1">
 
-The only restriction on modelines is the pixel clock defined for the dummy driver and monitor: at higher resolution, you may need to lower the vertical refresh rate to ensure the mode remains valid.
-If your new resolution does not get used, check the X11 server log file (usually in `~/.xpra/Xorg.$DISPLAY.log` with xpra)
-</details>
+### Sizing `VideoRam`
 
-### Large Screens
-If you have an unusually large display configuration (multiple monitors), you may also need to increase the memory and/or increase the "virtual size".
+The `VideoRam` value in `xorg.conf` (in kB) caps the dummy driver’s framebuffer
+pool. Three things share that pool:
 
+1. **Virtual root-window back buffer.** It is sized by the active `Display`
+   subsection—the one matching `DefaultDepth` at startup, not all `Display`
+   subsections combined. The cost is roughly `Virtual.w × Virtual.h ×
+   bytes_per_pixel`. With `DefaultDepth 24` and `Virtual 11520×6318`, that is
+   about 218 MB; depth 30 is about 292 MB and depth 16 about 146 MB. A
+   `Virtual 16384 16384` display would exceed 1 GB at 24 bpp.
+2. **Drawable buffers and pixmaps from client X11 applications.** This is
+   application-dependent and often the second-largest contributor. Software
+   OpenGL apps using Mesa’s `llvmpipe` can allocate very large pixmaps;
+   `vglrun` avoids this by routing GL through the host GPU. See [OpenGL](OpenGL.md)
+   and the [Memory](Memory.md#virtualgl--vglrun) guide.
+3. **Cursor and offscreen buffers.** These are small.
+
+</section>
+
+<section class="docs-card docs-card-wide" markdown="1">
+
+### Practical reductions
+
+Reduce memory use in this order:
+
+- **Lower `Virtual`** to match the largest client display. A `Virtual 3840×2160`
+  configuration uses about 32 MB of back-buffer instead of about 218 MB at
+  depth 24, and pixmap allocations scale with the same dimensions.
+- **Use `vglrun`** for OpenGL applications to keep their backing buffers off
+  Xdummy.
+- **Do not expand `VideoRam` further than necessary.** The default 768 MB is a
+  generous ceiling for a single 24-bit `11520×6318` back buffer and a healthy
+  pixmap pool. Smaller setups, such as a `1920×1080` desktop, work at 192 MB.
+
+</section>
+
+<section class="docs-card" markdown="1">
+
+### Display subsections
+
+Removing unused `Display` subsections for depths 8, 16, or 30 does not save
+framebuffer memory. Only the subsection matching `DefaultDepth` is active; the
+others are configuration for starting Xorg at a different depth.
+
+</section>
+
+<section class="docs-card" markdown="1">
+
+### Verify memory usage
+
+See [Memory.md](Memory.md) for measured RSS deltas and how to read the
+`display.memory.*` keys from `xpra info`.
+
+</section>
+
+<section class="docs-card docs-card-wide" markdown="1">
+
+### History
+
+The current defaults come from several sizing rounds documented in the
+[CHANGELOG](../CHANGELOG.md): increased default dummy-driver memory, reduced
+Xdummy memory usage through lower maximum resolutions, and fixes for the X11
+server pixmap memory leak.
+
+</section>
+</div>
+
+<div class="docs-section-heading" markdown="1">
 
 ## Packaging
 
-<details>
-  <summary>versions required</summary>
+Most recent distributions ship compatible Xorg and dummy-driver packages.
 
-Most recent distributions now ship compatible packages: Xorg version 1.12 or later, dummy driver version 0.3.5 or later; though some may have issues with non world-readable binaries
-</details>
-<details>
-  <summary>patches</summary>
+</div>
 
-* [Constant-DPI](../blob/master/packaging/rpm/0002-Constant-DPI.patch)
-* [pointer-limits](../blob/master/packaging/rpm/0003-fix-pointer-limits.patch) to fix unresponsive clicks after resizing up - see [#349](https://github.com/Xpra-org/xpra/issues/349)
+<div class="docs-grid" markdown="1">
+<section class="docs-card" markdown="1">
 
-The dummy packages in the xpra repositories include those patches.
-</details>
-<details>
-  <summary>libGL Driver Conflicts</summary>
+### Required versions
 
-With older distributions that do not use [libglvnd](https://github.com/NVIDIA/libglvnd), proprietary drivers usually install their own copy of `libGL` which conflicts with the use of software OpenGL rendering. You cannot use this GL library to render directly on `Xdummy` (or `Xvfb`).
+- `Xorg` 1.12 or later
+- `dummy` driver 0.3.5 or later
 
-The best way to deal with this is to use [VirtualGL](http://www.virtualgl.org/) to take advantage of the `OpenGL` acceleration provided by the graphics card, just run: `vglrun yourapplication`.
+</section>
 
-To make `vglrun` work properly with Nvidia proprietary drivers make sure to create `/etc/X11/xorg.conf` using `sudo nvidia-xconfig`.
+<section class="docs-card docs-card-wide" markdown="1">
 
-The alternative is often to disable `OpenGL` altogether. (more information here: [#580](https://github.com/Xpra-org/xpra/issues/580)
-</details>
-<details>
-  <summary>Ubuntu</summary>
+### Optional dummy-driver patch
 
-Ubuntu does weird things with their Xorg server which prevents it from running Xdummy (tty permission issues).
+Since dummy driver 0.4.0, Xpra adds one optional patch to the version found in
+the Xpra repositories:
 
-Status: at time of writing, Xdummy can be used with 18.04 but not with earlier versions.
+[0006-Dummy-Disconnect.patch](https://github.com/Xpra-org/xpra/blob/master/packaging/rpm/patches/0006-Dummy-Disconnect.patch)
 
-Then there are also ABI problems with their HWE releases, which is why Xdummy is not used by default on Ubuntu.
-</details>
-<details>
-  <summary>non-suid binary</summary>
+</section>
+</div>
 
-If you distribution ships the newer version but only installs a suid Xorg binary, Xpra should have installed the [xpra_Xdummy](../../fs/bin/xpra_Xdummy) wrapper script and configured xpra.conf to use it instead of the regular Xorg binary. 
+<div class="docs-section-heading" markdown="1">
 
-This script executes `Xorg` via `ld-linux.so`, which takes care of stripping the suid bit.
-</details>
+## Other issues
+
+These platform and graphics-driver issues can prevent Xdummy from starting or
+can affect OpenGL applications.
+
+</div>
+
+<div class="docs-grid" markdown="1">
+<section class="docs-card" markdown="1">
+
+### libGL driver conflicts
+
+Older distributions without [libglvnd](https://github.com/NVIDIA/libglvnd)
+often install a proprietary `libGL` that conflicts with software OpenGL on
+Xdummy or Xvfb. Use [VirtualGL](http://www.virtualgl.org/) and run
+`vglrun yourapplication` to use the graphics card. With Nvidia drivers, create
+`/etc/X11/xorg.conf` with `sudo nvidia-xconfig`.
+
+Alternatively, disable OpenGL; see [#580](https://github.com/Xpra-org/xpra/issues/580).
+
+</section>
+
+<section class="docs-card" markdown="1">
+
+### Debian and Ubuntu
+
+On older releases (before Debian `trixie` and Ubuntu `resolute`), their Xorg
+packaging can prevent Xdummy from running because of TTY permission issues.
+It may also interfere with other sessions that should be isolated;
+[crashing other X11 sessions](https://github.com/Xpra-org/xpra/issues/2834) is a
+serious security issue, so these releases use Xvfb by default.
+
+Xpra runs the non-setuid `/usr/lib/xorg/Xorg` binary directly, not the
+`/usr/bin/Xorg` script which may execute the setuid `Xorg.wrap` from the
+`xserver-xorg-legacy` package.
+If you see this problem on a newer release, please report it and switch back to Xvfb
+using `xvfb = Xvfb` in `/etc/xpra/conf.d/55_server_x11.conf`.
+
+</section>
+
+<section class="docs-card docs-card-wide" markdown="1">
+
+### Non-setuid Xorg binary
+
+If your distribution ships a newer Xorg but only installs a setuid binary, Xpra
+should install the [xpra_Xdummy wrapper](https://github.com/Xpra-org/xpra/tree/master/fs/bin/xpra_Xdummy)
+and configure `xpra.conf` to use it. The wrapper executes Xorg through
+`ld-linux.so` to strip the setuid bit. Some distributions have issues with
+non-world-readable binaries that prevent this from working.
+
+</section>
+</div>

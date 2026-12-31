@@ -22,7 +22,7 @@ encoding = auto
 # video-encoders = x264, vpx, nvenc
 # video-encoders = none
 # video-encoders = all
-# video-encoders = all,-x265
+# video-encoders = all,-x264
 video-encoders = all
 
 # Used by both the client and server for colourspace conversion:
@@ -32,7 +32,7 @@ video-encoders = all
 csc-modules = all
 
 # Used by the client for decoding:
-# video-decoders = avcodec2, vpx
+# video-decoders = vpx
 # video-decoders = none
 # video-decoders = all
 video-decoders = all
@@ -53,7 +53,7 @@ quality = auto
 
 # For auto quality only:
 #min-quality = 50
-min-quality = 30
+min-quality = 1
 
 # Use fixed speed
 # (value is a percentage or "auto"):
@@ -61,8 +61,8 @@ min-quality = 30
 speed = auto
 
 # For auto speed only:
-#min-speed = 0
-min-speed = 30
+#min-speed = 30
+min-speed = 1
 
 # Idle delay in seconds before doing an automatic lossless refresh:
 auto-refresh-delay = 0.15
@@ -80,6 +80,14 @@ auto-refresh-delay = 0.15
 #pixel-depth = 24
 #pixel-depth = 30
 pixel-depth = 0
+
+# Refresh rate configured for the virtual display
+# in Hertz, as a percentage of the value detected, or as a range:
+# refresh-rate = auto
+# refresh-rate = 60
+# refresh-rate = 50%%
+# refresh-rate = 10-144
+refresh-rate = auto
 
 # Video encoders loaded by the server
 # (all of them unless specified)

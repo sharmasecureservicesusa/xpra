@@ -1,42 +1,54 @@
 # This file is part of Xpra.
-# Copyright (C) 2014-2018 Antoine Martin <antoine@xpra.org>
+# Copyright (C) 2014 Antoine Martin <antoine@xpra.org>
 # Xpra is released under the terms of the GNU GPL v2, or, at your option, any
 # later version. See the file COPYING for details.
 
-#cython: auto_pickle=False, cdivision=True, language_level=3
-
 import os
+from time import monotonic
+from typing import Any
+from collections.abc import Sequence
 
+from libc.stdint cimport uint8_t, uint32_t, uintptr_t    # pylint: disable=syntax-error
+from libc.stdlib cimport free    # pylint: disable=syntax-error
+from libc.string cimport memset  # pylint: disable=syntax-error
+from xpra.buffers.membuf cimport buffer_context
+
+from xpra.codecs.image import ImageWrapper
+from xpra.codecs.constants import check_supported, VideoSpec, is_screen_content
+from xpra.net.compression import Compressed
+from xpra.codecs.debug import may_save_image
+from xpra.util.env import envbool, envint
+from xpra.util.objects import typedict
 from xpra.log import Logger
 log = Logger("encoder", "webp")
 
-from libc.stdlib cimport free   #pylint: disable=syntax-error
-from libc.string cimport memset #pylint: disable=syntax-error
 
-from xpra.buffers.membuf cimport object_as_buffer
-
-from xpra.util import envbool, envint
 cdef int LOG_CONFIG = envbool("XPRA_WEBP_LOG_CONFIG", False)
 cdef int WEBP_THREADING = envbool("XPRA_WEBP_THREADING", True)
-cdef int LOSSLESS_THRESHOLD = envint("XPRA_WEBP_LOSSLESS_THRESHOLD", 75)
-cdef int SUBSAMPLING_THRESHOLD = envint("XPRA_WEBP_SUBSAMPLING_THRESHOLD", 40)
-assert SUBSAMPLING_THRESHOLD<=LOSSLESS_THRESHOLD, "lossless threshold must be higher than subsampling threshold"
-assert LOSSLESS_THRESHOLD>=0 and LOSSLESS_THRESHOLD<=100, "invalid lossless threshold: %i" % LOSSLESS_THRESHOLD
+cdef int SUBSAMPLING_THRESHOLD = envint("XPRA_WEBP_SUBSAMPLING_THRESHOLD", 80)
+#lossy webp is always 4:2:0, so the sharp (and slow) RGB->YUV conversion
+#is the only lever we have for preserving coloured glyph edges.
+#it costs around 5 times more cpu:
+cdef int SHARP_YUV = envbool("XPRA_WEBP_SHARP_YUV", True)
+#`browser` and `desktop` windows have sharp edges worth preserving,
+#but they are also the largest ones: give up on the sharp conversion
+#when we are already scraping the bottom of both budgets
+cdef int SHARP_YUV_LOW_QUALITY = envint("XPRA_WEBP_SHARP_YUV_LOW_QUALITY", 30)
+cdef int SHARP_YUV_LOW_SPEED = envint("XPRA_WEBP_SHARP_YUV_LOW_SPEED", 30)
+#continuous tone content has no glyph edges to save,
+#so it only gets the sharp conversion when we have cpu to spare:
+cdef int SHARP_YUV_SPEED = envint("XPRA_WEBP_SHARP_YUV_SPEED", 30)
 
-cdef inline int MIN(int a, int b):
+
+cdef inline int MIN(int a, int b) noexcept nogil:
     if a<=b:
         return a
     return b
-cdef inline int MAX(int a, int b):
+
+cdef inline int MAX(int a, int b) noexcept nogil:
     if a>=b:
         return a
     return b
-
-
-from libc.stdint cimport uint8_t, uint32_t, uintptr_t
-
-cdef extern from *:
-    ctypedef unsigned long size_t
 
 
 DEF WEBP_MAX_DIMENSION = 16383
@@ -60,18 +72,12 @@ cdef extern from "webp/encode.h":
     WebPPreset WEBP_PRESET_ICON         #small-sized colorful images
     WebPPreset WEBP_PRESET_TEXT         #text-like
 
-    ctypedef int WebPEncCSP
-    #chroma sampling
-    WebPEncCSP WEBP_YUV420              #4:2:0
-    WebPEncCSP WEBP_YUV422              #4:2:2
-    WebPEncCSP WEBP_YUV444              #4:4:4
-    WebPEncCSP WEBP_YUV400              #grayscale
-    WebPEncCSP WEBP_CSP_UV_MASK         #bit-mask to get the UV sampling factors
-    WebPEncCSP WEBP_YUV420A
-    WebPEncCSP WEBP_YUV422A
-    WebPEncCSP WEBP_YUV444A
-    WebPEncCSP WEBP_YUV400A             #grayscale + alpha
-    WebPEncCSP WEBP_CSP_ALPHA_BIT       #bit that is set if alpha is present
+    ctypedef enum WebPEncCSP:
+        #chroma sampling
+        WEBP_YUV420                     #4:2:0
+        WEBP_YUV420A                    #4:2:0 + alpha
+        WEBP_CSP_UV_MASK                #bit-mask to get the UV sampling factors
+        #WEBP_CSP_ALPHA_BIT              #bit that is set if alpha is present
 
     ctypedef int WebPEncodingError
     WebPEncodingError VP8_ENC_OK
@@ -135,7 +141,11 @@ cdef extern from "webp/encode.h":
                                         #transparent area. Otherwise, discard this invisible
                                         #RGB information for better compression. The default
                                         #value is 0.
-        uint32_t pad[3]                 #padding for later use
+
+        int use_delta_palette           #reserved
+        int use_sharp_yuv               #if needed, use sharp (and slow) RGB->YUV conversion
+        int qmin                        #minimum permissible quality factor
+        int qmax                        #maximum permissible quality factor
 
     ctypedef struct WebPMemoryWriter:
         uint8_t* mem                    #final buffer (of size 'max_size', larger than 'size').
@@ -214,7 +224,7 @@ cdef extern from "webp/encode.h":
         void* pad5[2]                   #padding for later use
 
     void WebPMemoryWriterInit(WebPMemoryWriter* writer)
-    int WebPMemoryWrite(const uint8_t* data, size_t data_size, const WebPPicture* picture)
+    int WebPMemoryWrite(const uint8_t* data, size_t data_size, const WebPPicture* picture) nogil
 
     int WebPConfigInit(WebPConfig* config)
     int WebPConfigPreset(WebPConfig* config, WebPPreset preset, float quality)
@@ -226,25 +236,25 @@ cdef extern from "webp/encode.h":
     # Previous buffer will be free'd, if any.
     # *rgb buffer should have a size of at least height * rgb_stride.
     # Returns false in case of memory error.
-    int WebPPictureImportRGB(WebPPicture* picture, const uint8_t* rgb, int rgb_stride)
+    int WebPPictureImportRGB(WebPPicture* picture, const uint8_t* rgb, int rgb_stride) nogil
     # Same, but for RGBA buffer.
-    int WebPPictureImportRGBA(WebPPicture* picture, const uint8_t* rgba, int rgba_stride)
+    int WebPPictureImportRGBA(WebPPicture* picture, const uint8_t* rgba, int rgba_stride) nogil
     # Same, but for RGBA buffer. Imports the RGB direct from the 32-bit format
     # input buffer ignoring the alpha channel. Avoids needing to copy the data
     # to a temporary 24-bit RGB buffer to import the RGB only.
-    int WebPPictureImportRGBX(WebPPicture* picture, const uint8_t* rgbx, int rgbx_stride)
+    int WebPPictureImportRGBX(WebPPicture* picture, const uint8_t* rgbx, int rgbx_stride) nogil
 
     # Variants of the above, but taking BGR(A|X) input.
-    int WebPPictureImportBGR(WebPPicture* picture, const uint8_t* bgr, int bgr_stride)
-    int WebPPictureImportBGRA(WebPPicture* picture, const uint8_t* bgra, int bgra_stride)
-    int WebPPictureImportBGRX(WebPPicture* picture, const uint8_t* bgrx, int bgrx_stride)
+    int WebPPictureImportBGR(WebPPicture* picture, const uint8_t* bgr, int bgr_stride) nogil
+    int WebPPictureImportBGRA(WebPPicture* picture, const uint8_t* bgra, int bgra_stride) nogil
+    int WebPPictureImportBGRX(WebPPicture* picture, const uint8_t* bgrx, int bgrx_stride) nogil
 
     # Converts picture->argb data to the YUVA format specified by 'colorspace'.
     # Upon return, picture->use_argb is set to false. The presence of real
     # non-opaque transparent values is detected, and 'colorspace' will be
     # adjusted accordingly. Note that this method is lossy.
     # Returns false in case of error.
-    int WebPPictureARGBToYUVA(WebPPicture* picture, WebPEncCSP colorspace)
+    int WebPPictureARGBToYUVA(WebPPicture* picture, WebPEncCSP colorspace) nogil
 
     # Converts picture->yuv to picture->argb and sets picture->use_argb to true.
     # The input format must be YUV_420 or YUV_420A.
@@ -252,17 +262,17 @@ cdef extern from "webp/encode.h":
     # raw ARGB samples, since using YUV420 is comparatively lossy. Also, the
     # conversion from YUV420 to ARGB incurs a small loss too.
     # Returns false in case of error.
-    int WebPPictureYUVAToARGB(WebPPicture* picture)
+    int WebPPictureYUVAToARGB(WebPPicture* picture) nogil
 
     # Helper function: given a width x height plane of YUV(A) samples
     # (with stride 'stride'), clean-up the YUV samples under fully transparent
     # area, to help compressibility (no guarantee, though).
-    void WebPCleanupTransparentArea(WebPPicture* picture)
+    void WebPCleanupTransparentArea(WebPPicture* picture) nogil
 
     # Scan the picture 'picture' for the presence of non fully opaque alpha values.
     # Returns true in such case. Otherwise returns false (indicating that the
     # alpha plane can be ignored altogether e.g.).
-    int WebPPictureHasTransparency(const WebPPicture* picture)
+    int WebPPictureHasTransparency(const WebPPicture* picture) nogil
 
     # Main encoding call, after config and picture have been initialized.
     # 'picture' must be less than 16384x16384 in dimension (cf WEBP_MAX_DIMENSION),
@@ -274,10 +284,17 @@ cdef extern from "webp/encode.h":
     # the former for lossy encoding, and the latter for lossless encoding
     # (when config.lossless is true). Automatic conversion from one format to
     # another is provided but they both incur some loss.
-    int WebPEncode(const WebPConfig* config, WebPPicture* picture)
+    int WebPEncode(const WebPConfig* config, WebPPicture* picture) nogil
+
+    #  Rescale a picture to new dimension width x height.
+    # If either 'width' or 'height' (but not both) is 0 the corresponding
+    # dimension will be calculated preserving the aspect ratio.
+    # No gamma correction is applied.
+    # Returns false in case of error (invalid parameter or insufficient memory).
+    int WebPPictureRescale(WebPPicture* pic, int width, int height) nogil
 
 
-ERROR_TO_NAME = {
+ERROR_TO_NAME: dict[int, str] = {
 #VP8_ENC_OK
     VP8_ENC_ERROR_OUT_OF_MEMORY             : "memory error allocating objects",
     VP8_ENC_ERROR_BITSTREAM_OUT_OF_MEMORY   : "memory error while flushing bits",
@@ -289,72 +306,118 @@ ERROR_TO_NAME = {
     VP8_ENC_ERROR_BAD_WRITE                 : "error while flushing bytes",
     VP8_ENC_ERROR_FILE_TOO_BIG              : "file is bigger than 4G",
     VP8_ENC_ERROR_USER_ABORT                : "abort request by user",
-    }
+}
 
-PRESETS = {
+PRESETS: dict[int, str] = {
     WEBP_PRESET_DEFAULT      : "default",
     WEBP_PRESET_PICTURE      : "picture",
     WEBP_PRESET_PHOTO        : "photo",
     WEBP_PRESET_DRAWING      : "drawing",
     WEBP_PRESET_ICON         : "icon",
     WEBP_PRESET_TEXT         : "text",
-    }
-PRESET_NAME_TO_CONSTANT = {}
+}
+PRESET_NAME_TO_CONSTANT: dict[str, int] = {}
 for k,v in PRESETS.items():
     PRESET_NAME_TO_CONSTANT[v] = k
 
-CONTENT_TYPE_PRESET = {
-    "picture"   : WEBP_PRESET_PICTURE,
-    "text"      : WEBP_PRESET_TEXT,
-    "browser"   : WEBP_PRESET_TEXT,
-    }
+#these windows are made of glyph edges,
+#preserving them always outweighs the cost of the sharp conversion:
+SHARP_YUV_TYPES: Sequence[str] = ("text", "lossless")
 
-IMAGE_HINT = {
+#screen content is handled separately, see `get_preset` below:
+CONTENT_TYPE_PRESET: dict[str, int] = {
+    "video"     : WEBP_PRESET_PHOTO,
+    "picture"   : WEBP_PRESET_PICTURE,
+}
+
+CSP_NAMES: dict[int, str] = {
+    WEBP_YUV420         : "YUV420",
+    WEBP_YUV420A        : "YUV420A",
+    WEBP_CSP_UV_MASK    : "UV_MASK",
+}
+
+IMAGE_HINT: dict[int, str] = {
     WEBP_HINT_DEFAULT     : "default",
     WEBP_HINT_PICTURE     : "picture",
     WEBP_HINT_PHOTO       : "photo",
     WEBP_HINT_GRAPH       : "graph",
-    }
-HINT_NAME_TO_CONSTANT = {}
+}
+HINT_NAME_TO_CONSTANT: dict[str, int] = {}
 for k,v in IMAGE_HINT.items():
     HINT_NAME_TO_CONSTANT[v] = k
 
-CONTENT_TYPE_HINT = {
-    "picture"   : WEBP_HINT_PICTURE,
-    }
-
-cdef WebPImageHint DEFAULT_IMAGE_HINT = HINT_NAME_TO_CONSTANT.get(os.environ.get("XPRA_WEBP_IMAGE_HINT", "graph").lower(), WEBP_HINT_GRAPH)
-cdef WebPPreset DEFAULT_PRESET = PRESET_NAME_TO_CONSTANT.get(os.environ.get("XPRA_WEBP_PRESET", "text").lower(), WEBP_PRESET_TEXT)
+cdef WebPImageHint DEFAULT_IMAGE_HINT = HINT_NAME_TO_CONSTANT.get(os.environ.get("XPRA_WEBP_IMAGE_HINT", "default").lower(), WEBP_HINT_DEFAULT)
+cdef WebPPreset DEFAULT_PRESET = PRESET_NAME_TO_CONSTANT.get(os.environ.get("XPRA_WEBP_PRESET", "default").lower(), WEBP_PRESET_DEFAULT)
 cdef WebPPreset PRESET_SMALL = PRESET_NAME_TO_CONSTANT.get(os.environ.get("XPRA_WEBP_PRESET_SMALL", "icon").lower(), WEBP_PRESET_ICON)
 
 
-def get_encodings():
-    return ["webp"]
+def get_type() -> str:
+    return "webp"
 
-def get_version():
+
+def get_encodings() -> Sequence[str]:
+    return ("webp", )
+
+
+def get_version() -> tuple[int, int, int]:
     cdef int version = WebPGetEncoderVersion()
     log("WebPGetEncoderVersion()=%#x", version)
     return (version >> 16) & 0xff, (version >> 8) & 0xff, version & 0xff
 
-def get_info():
-    return  {
-            "version"       : get_version(),
-            "encodings"     : get_encodings(),
-            "threading"     : bool(WEBP_THREADING),
-            "image-hint"    : DEFAULT_IMAGE_HINT,
-            "image-hints"   : tuple(IMAGE_HINT.values()),
-            "preset"        : DEFAULT_PRESET,
-            "preset-small"  : PRESET_SMALL,
-            "presets"       : tuple(PRESETS.values()),
-            }
 
-def webp_check(int ret):
+def get_info() -> dict[str, Any]:
+    return {
+        "version"       : get_version(),
+        "encodings"     : get_encodings(),
+        "threading"     : bool(WEBP_THREADING),
+        "image-hint"    : DEFAULT_IMAGE_HINT,
+        "image-hints"   : tuple(IMAGE_HINT.values()),
+        "preset"        : DEFAULT_PRESET,
+        "preset-small"  : PRESET_SMALL,
+        "presets"       : tuple(PRESETS.values()),
+    }
+
+
+INPUT_PIXEL_FORMATS = ("RGBX", "RGBA", "BGRX", "BGRA", "RGB", "BGR")
+
+
+def get_specs() -> Sequence[VideoSpec]:
+    specs: Sequence[VideoSpec] = []
+    for in_cs in INPUT_PIXEL_FORMATS:
+        out_cs = in_cs
+        specs.append(VideoSpec(
+                encoding="webp", input_colorspace=in_cs, output_colorspaces=(out_cs, ),
+                has_lossless_mode=False,
+                codec_class=Encoder, codec_type="webp",
+                setup_cost=0, cpu_cost=100, gpu_cost=0,
+                min_w=16, min_h=16, max_w=4*1024, max_h=4*1024,
+                can_scale=True,
+                score_boost=-50,
+            )
+        )
+    return specs
+
+
+cdef inline webp_check(int ret):
     if ret==0:
         return
     err = ERROR_TO_NAME.get(ret, ret)
-    raise Exception("error: %s" % err)
+    raise RuntimeError("error: %s" % err)
 
-cdef float fclamp(int v):
+
+cdef inline unsigned char use_sharp_yuv(int quality, int speed, content_types: Sequence[str]):
+    #(the lossless encoder does not do any chroma subsampling)
+    if not SHARP_YUV or quality>=100:
+        return False
+    if not is_screen_content(content_types):
+        return speed<SHARP_YUV_SPEED
+    if any(x in content_types for x in SHARP_YUV_TYPES):
+        #whatever the speed setting
+        return True
+    return quality>=SHARP_YUV_LOW_QUALITY or speed>=SHARP_YUV_LOW_SPEED
+
+
+cdef inline float fclamp(int v) noexcept nogil:
     if v<0:
         v = 0
     elif v>100:
@@ -362,7 +425,7 @@ cdef float fclamp(int v):
     return <float> v
 
 
-cdef get_config_info(WebPConfig *config):
+cdef dict get_config_info(WebPConfig *config):
     return {
         "lossless"          : config.lossless,
         "method"            : config.method,
@@ -386,165 +449,419 @@ cdef get_config_info(WebPConfig *config):
         "emulate_jpeg_size" : config.emulate_jpeg_size,
         "thread_level"      : config.thread_level,
         "low_memory"        : config.low_memory,
-        }
+    }
 
-def encode(image, int quality=50, int speed=50, supports_alpha=False, content_type=""):
-    pixel_format = image.get_pixel_format()
-    if pixel_format not in ("RGBX", "RGBA", "BGRX", "BGRA"):
-        raise Exception("unsupported pixel format %s" % pixel_format)
-    cdef unsigned int width = image.get_width()
-    cdef unsigned int height = image.get_height()
-    cdef unsigned int stride = image.get_rowstride()
-    cdef unsigned int Bpp = len(pixel_format)
-    if width>WEBP_MAX_DIMENSION or height>WEBP_MAX_DIMENSION:
-        raise Exception("this image is too big for webp: %ix%i" % (width, height))
-    pixels = image.get_pixels()
 
-    cdef uint8_t *pic_buf
-    cdef Py_ssize_t pic_buf_len = 0
+
+cdef class Encoder:
+    cdef int width
+    cdef int height
+    cdef object src_format
+    cdef unsigned int Bpp
+    cdef int quality
+    cdef int speed
+    cdef unsigned char alpha
+    cdef unsigned char sharp_yuv
+    cdef object content_types
+    cdef long frames
     cdef WebPConfig config
-    cdef WebPPreset preset = DEFAULT_PRESET
+    cdef WebPPreset preset
+    cdef object __weakref__
+
+    def __init__(self):
+        self.width = self.height = self.quality = self.frames = 0
+
+    def init_context(self, encoding: str, width : int, height : int, src_format: str, options: typedict) -> None:
+        check_supported("webp", "encoding", encoding, ("webp", ))
+        check_supported("webp", "source format", src_format, INPUT_PIXEL_FORMATS)
+        self.width = width
+        self.height = height
+        self.src_format = src_format
+        self.Bpp = len(src_format)     #ie: "BGRA" -> 4
+        self.quality = options.intget("quality", 50)
+        self.speed = options.intget("speed", 50)
+        self.alpha = src_format.find("A")>=0
+        self.content_types = options.strtupleget("content-types", ())
+        self.configure_encoder()
+
+    cdef void configure_encoder(self):
+        config_init(&self.config)
+        self.preset = get_preset(self.width, self.height, self.content_types)
+        self.sharp_yuv = use_sharp_yuv(self.quality, self.speed, self.content_types)
+        configure_preset(&self.config, self.preset, self.quality)
+        configure_encoder(&self.config, self.quality, self.speed, self.alpha, self.sharp_yuv)
+        configure_image_hint(&self.config, self.content_types)
+        validate_config(&self.config)
+
+    def is_ready(self) -> bool:
+        return self.width>0 and self.height>0
+
+    def is_closed(self) -> bool:
+        return self.width==0 or self.height==0
+
+    def clean(self) -> None:
+        self.width = self.height = self.quality = 0
+
+    def get_encoding(self) -> str:
+        return "webp"
+
+    def get_width(self) -> int:
+        return self.width
+
+    def get_height(self) -> int:
+        return self.height
+
+    def get_type(self) -> str:
+        return "webp"
+
+    def get_src_format(self) -> str:
+        return self.src_format
+
+    def get_info(self) -> dict[str,Any]:
+        info = get_info()
+        info |= {
+            "frames"        : int(self.frames),
+            "width"         : self.width,
+            "height"        : self.height,
+            "alpha"         : bool(self.alpha),
+            "pixel-format"  : self.src_format,
+            "content-type"  : self.content_types,
+            "preset"        : PRESETS.get(self.preset, self.preset),
+            "sharp-yuv"     : bool(self.sharp_yuv),
+        }
+        return info
+
+    def compress_image(self, image: ImageWrapper, options: typedict) -> tuple:
+        reconfigure = False
+        quality = options.get("quality", -1)
+        speed = options.get("speed", -1)
+        pixel_format = image.get_pixel_format()
+        if quality>0 and quality!=self.quality:
+            self.quality = quality
+            reconfigure = True
+        if speed>0 and speed!=self.speed:
+            self.speed = speed
+            reconfigure = True
+        if image.get_width()!=self.width or image.get_height()!=self.height:
+            self.width = image.get_width()
+            self.height = image.get_height()
+            reconfigure = True
+        if pixel_format!=self.src_format:
+            self.src_format = pixel_format
+            self.Bpp = len(pixel_format)
+            self.alpha = pixel_format.find("A")>=0
+            reconfigure = True
+        content_types = options.strtupleget("content-types", ())
+        if content_types != self.content_types:
+            self.content_types = content_types
+            reconfigure = True
+        if reconfigure:
+            log("webp reconfigure")
+            self.configure_encoder()
+
+        cdef unsigned int stride = image.get_rowstride()
+        pixels = image.get_plane(0)
+        cdef WebPPicture pic
+        import_picture(&pic, self.width, self.height,
+                       stride,
+                       self.alpha,
+                       pixel_format, pixels)
+
+        cdef int scaled_width = options.intget("scaled-width", self.width)
+        cdef int scaled_height = options.intget("scaled-height", self.height)
+        if scaled_width!=self.width or scaled_height!=self.height:
+            scale_picture(&pic, scaled_width, scaled_height)
+
+        client_options = {
+            "rgb_format"  : pixel_format,
+            "frame" : self.frames,
+        }
+        if pic.width!=self.width or pic.height!=self.height:
+            client_options["scaled_size"] = pic.width, pic.height
+        self.frames += 1
+        cdef int subsample = self.quality < SUBSAMPLING_THRESHOLD
+        if subsample:
+            #(when using sharp yuv, `WebPEncode` does the conversion for us)
+            if not self.sharp_yuv:
+                if self.alpha:
+                    to_yuv(&pic, WEBP_YUV420A)
+                else:
+                    to_yuv(&pic, WEBP_YUV420)
+            client_options["subsampling"] = "YUV420P"
+
+        cdata = webp_encode(&self.config, &pic)
+
+        if self.config.lossless:
+            client_options["quality"] = 100
+        else:
+            client_options["quality"] = max(0, min(99, quality))
+        if self.alpha:
+            client_options["has_alpha"] = True
+        log("webp compression ratio=%2i%%, client-options=%s",
+            100*len(cdata)//(self.width*self.height*self.Bpp), client_options)
+        if LOG_CONFIG>0:
+            log("webp.compress used config: %s", get_config_info(&self.config))
+        may_save_image("webp", cdata)
+        return cdata, client_options
+
+
+cdef inline WebPPreset get_preset(unsigned int width, unsigned int height, content_types: Sequence[str]):
+    if is_screen_content(content_types):
+        #sharp synthetic edges: no noise shaping and no deblocking,
+        #which is exactly what `WEBP_PRESET_TEXT` gives us
+        return WEBP_PRESET_TEXT
+    for content_type, preset in CONTENT_TYPE_PRESET.items():
+        if content_type in content_types:
+            return preset
     #only use icon for small squarish rectangles
     if width*height<=2304 and abs(width-height)<=16:
-        preset = PRESET_SMALL
-    preset = CONTENT_TYPE_PRESET.get(content_type, preset)
-    cdef WebPImageHint image_hint = CONTENT_TYPE_HINT.get(content_type, DEFAULT_IMAGE_HINT)
+        return PRESET_SMALL
+    return DEFAULT_PRESET
 
-    cdef int ret = object_as_buffer(pixels, <const void**> &pic_buf, &pic_buf_len)
-    assert ret==0, "failed to get buffer from pixel object: %s (returned %s)" % (type(pixels), ret)
-    log("webp.compress(%s, %i, %i, %s, %s) buf=%#x", image, width, height, supports_alpha, content_type, <uintptr_t> pic_buf)
-    cdef int size = stride * height
-    assert pic_buf_len>=size, "pixel buffer is too small: expected at least %s bytes but got %s" % (size, pic_buf_len)
 
-    cdef int threshold_delta = -int(content_type=="text")*20
-
-    cdef int i
-    cdef int alpha_int = int(supports_alpha and pixel_format.find("A")>=0)
-    cdef int use_argb = int(quality>=(SUBSAMPLING_THRESHOLD+threshold_delta))
-    if alpha_int==0 and Bpp==4:
-        #ensure webp will not decide to encode the alpha channel
-        #(this is stupid: we should be able to pass a flag instead)
-        i = 3
-        if size>524288:
-            #enough pixels that we should release the gil:
-            with nogil:
-                while i<size:
-                    pic_buf[i] = 0xff
-                    i += 4
-        else:
-            while i<size:
-                pic_buf[i] = 0xff
-                i += 4
-
-    ret = WebPConfigInit(&config)
+cdef inline void config_init(WebPConfig *config):
+    cdef int ret = WebPConfigInit(config)
     if not ret:
-        raise Exception("failed to initialize webp config")
+        raise RuntimeError("failed to initialize webp config")
 
-    ret = WebPConfigPreset(&config, preset, fclamp(quality))
-    if not ret:
-        raise Exception("failed to set webp preset")
 
-    #tune it:
-    config.lossless = quality>=(LOSSLESS_THRESHOLD+threshold_delta)
+cdef void configure_encoder(WebPConfig *config,
+                      unsigned int quality, unsigned int speed,
+                      unsigned char alpha, unsigned char sharp_yuv):
+    config.lossless = quality>=100
     if config.lossless:
-        #not much to gain from setting a high quality here,
-        #the latency will be higher for a negligible compression gain:
-        config.quality = fclamp(50-speed//2)
+        #'quality' actually controls the speed
+        #and anything above zero is just too slow:
+        config.quality = 0
+        config.autofilter = 1
     else:
-        #normalize quality: webp quality is much higher than jpeg's
-        #so we can go lower,
-        #[0,10,...,90,100] maps to:
-        #[0, 3, 7, 13, 20, 29, 40, 52, 66, 82, 100]
-        config.quality = fclamp(((quality+10)**2//121))
+        config.quality = fclamp(quality)
+        config.autofilter = 0
+    #`segments`, `sns_strength` and the `filter_*` settings are deliberately left alone:
+    #they belong to the preset chosen for this content-type
     #"method" takes values from 0 to 6,
     #but anything higher than 1 is dreadfully slow,
     #so only use method=1 when speed is already very low
     config.method = int(speed<10)
-    config.alpha_compression = alpha_int
-    config.alpha_filtering = MAX(0, MIN(2, speed/50)) * alpha_int
-    config.alpha_quality = quality * alpha_int
-    if config.lossless:
-        config.autofilter = 1
-    else:
-        config.segments = 1
-        config.sns_strength = 0
-        config.filter_strength = 0
-        config.filter_sharpness = 7-quality//15
-        config.filter_type = 0
-        config.autofilter = 0
-    config._pass = MAX(1, MIN(10, (100-speed)//10))
-    config.preprocessing = int(speed<50)
-    config.image_hint = image_hint
+    config.alpha_compression = alpha
+    config.alpha_filtering = MAX(0, MIN(2, speed//50)) * alpha
+    config.alpha_quality = quality * alpha
+    config.emulate_jpeg_size = 1
+    config._pass = MAX(1, MIN(10, (40-speed)//10))
+    #bit 1 is the segment smoothing, the dithering bit belongs to the preset:
+    config.preprocessing |= int(speed<30)
+    config.use_sharp_yuv = sharp_yuv
     config.thread_level = WEBP_THREADING
     config.partitions = 3
     config.partition_limit = MAX(0, MIN(100, 100-quality))
+    log("webp.configure_encoder config: lossless=%-5s, quality=%3i, method=%i, alpha=%3i,%3i,%3i, sharp-yuv=%s",
+        config.lossless, config.quality, config.method,
+        config.alpha_compression, config.alpha_filtering, config.alpha_quality, bool(sharp_yuv))
 
-    log("webp.compress config: lossless=%-5s, quality=%3i, method=%i, alpha=%3i,%3i,%3i, preset=%-8s, image hint=%s", config.lossless, config.quality, config.method,
-                    config.alpha_compression, config.alpha_filtering, config.alpha_quality, PRESETS.get(preset, preset), IMAGE_HINT.get(image_hint, image_hint))
-    ret = WebPValidateConfig(&config)
+
+cdef void configure_preset(WebPConfig *config, WebPPreset preset, int quality):
+    ret = WebPConfigPreset(config, preset, fclamp(quality))
     if not ret:
-        info = get_config_info(&config)
-        raise Exception("invalid webp configuration: %s" % info)
+        raise ValueError(f"failed to set webp preset {preset} and quality {quality}")
+    log("webp config: preset=%-8s", PRESETS.get(preset, preset))
 
+
+cdef void configure_image_hint(WebPConfig *config, content_types: Sequence[str]):
+    cdef WebPImageHint image_hint = DEFAULT_IMAGE_HINT
+    if is_screen_content(content_types):
+        #discrete tone image: this also halves
+        #the initial bitstream allocation of the lossless encoder
+        image_hint = WEBP_HINT_GRAPH
+    elif "picture" in content_types:
+        image_hint = WEBP_HINT_PICTURE
+    config.image_hint = image_hint
+    log("webp config: image hint=%s", IMAGE_HINT.get(image_hint, image_hint))
+
+
+cdef void validate_config(WebPConfig *config):
+    ret = WebPValidateConfig(config)
+    if not ret:
+        info = get_config_info(config)
+        raise RuntimeError("invalid webp configuration: %s" % info)
+
+
+def encode(coding: str, image: ImageWrapper, options: typedict) -> tuple:
+    log("webp.encode(%s, %s, %s)", coding, image, options)
+    check_supported("webp", "encoding", coding, ("webp", ))
+    pixel_format = image.get_pixel_format()
+    if pixel_format not in INPUT_PIXEL_FORMATS:
+        raise ValueError(f"unsupported pixel format {pixel_format!r}")
+    options = options or typedict()
+
+    cdef unsigned int width = image.get_width()
+    cdef unsigned int height = image.get_height()
+    cdef unsigned int stride = image.get_rowstride()
+    if width>=16384 or height>=16384:
+        raise ValueError("invalid image dimensions: %ix%i" % (width, height))
+    cdef unsigned int scaled_width = options.intget("scaled-width", width)
+    cdef unsigned int scaled_height = options.intget("scaled-height", height)
+    if scaled_width>=16384 or scaled_height>=16384:
+        raise ValueError("invalid scaled image dimensions: %ix%i" % (scaled_width, scaled_height))
+    cdef unsigned int Bpp = len(pixel_format)   #ie: "BGRA" -> 4
+    cdef unsigned int supports_alpha = options.boolget("alpha", True)
+    cdef unsigned char alpha = supports_alpha and pixel_format.find("A")>=0
+    cdef int quality = options.intget("quality", 50)
+    cdef int speed = options.intget("speed", 50)
+
+    cdef WebPConfig config
+    config_init(&config)
+
+    content_types = options.strtupleget("content-types", ())
+    cdef WebPPreset preset = get_preset(width, height, content_types)
+    cdef unsigned char sharp_yuv = use_sharp_yuv(quality, speed, content_types)
+    configure_preset(&config, preset, quality)
+    configure_encoder(&config, quality, speed, alpha, sharp_yuv)
+    configure_image_hint(&config, content_types)
+    validate_config(&config)
+
+    pixels = image.get_plane(0)
     cdef WebPPicture pic
-    ret = WebPPictureInit(&pic)
-    if not ret:
-        raise Exception("failed to initialise webp picture")
+    import_picture(&pic, width, height,
+                   stride,
+                   supports_alpha,
+                   pixel_format, pixels)
+
+    if scaled_width!=width or scaled_height!=height:
+        scale_picture(&pic, scaled_width, scaled_height)
 
     client_options = {
-        #no need to expose speed
-        #(not used for anything downstream)
-        #"speed"       : speed,
         "rgb_format"  : pixel_format,
-        }
+    }
+    if pic.width!=<int> width or pic.height!=<int> height:
+        client_options["scaled_size"] = pic.width, pic.height
+    cdef int subsample = quality < SUBSAMPLING_THRESHOLD
+    if subsample:
+        #(when using sharp yuv, `WebPEncode` does the conversion for us)
+        if not sharp_yuv:
+            if alpha:
+                to_yuv(&pic, WEBP_YUV420A)
+            else:
+                to_yuv(&pic, WEBP_YUV420)
+        client_options["subsampling"] = "YUV420P"
 
-    memset(&pic, 0, sizeof(WebPPicture))
+    cdata = webp_encode(&config, &pic)
+
+    if config.lossless:
+        client_options["quality"] = 100
+    else:
+        client_options["quality"] = max(0, min(99, quality))
+    if alpha:
+        client_options["has_alpha"] = True
+    log("webp.compress ratio=%i%%, client-options=%s", 100*len(cdata)//(width*height*Bpp), client_options)
+    if LOG_CONFIG>0:
+        log("webp.compress used config: %s", get_config_info(&config))
+    may_save_image("webp", cdata)
+    return "webp", Compressed("webp", cdata), client_options, width, height, 0, len(pixel_format.replace("A", ""))*8
+
+
+cdef void import_picture(WebPPicture *pic,
+                  unsigned int width, unsigned int height,
+                  unsigned int stride,
+                  unsigned char supports_alpha,
+                  pixel_format: str, pixels):
+    memset(pic, 0, sizeof(WebPPicture))
+    ret = WebPPictureInit(pic)
+    if not ret:
+        raise RuntimeError("failed to initialise webp picture")
+    cdef unsigned int Bpp = len(pixel_format)   #ie: "BGRA" -> 4
     pic.width = width
     pic.height = height
     pic.use_argb = 1
-    pic.argb = <uint32_t*> pic_buf
     pic.argb_stride = stride//Bpp
-    if not use_argb:
-        if WebPPictureARGBToYUVA(&pic, WEBP_YUV420A):
-            client_options["subsampling"] = "YUV420P"
-            #redundant (changed by WebPPictureARGBToYUVA):
-            #pic.use_argb = 0
+    cdef int size = stride * height
+    cdef double start = monotonic()
+    cdef double end
+    cdef const uint8_t* src
+    with buffer_context(pixels) as bc:
+        if len(bc)<size:
+            raise ValueError("pixel buffer is too small: expected at least %s bytes but got %s" % (size, len(bc)))
+        src = <const uint8_t*> (<uintptr_t> int(bc))
+
+        #import the pixel data into WebPPicture
+        if pixel_format=="RGB":
+            with nogil:
+                ret = WebPPictureImportRGB(pic, src, stride)
+        elif pixel_format=="BGR":
+            with nogil:
+                ret = WebPPictureImportBGR(pic, src, stride)
+        elif pixel_format=="RGBX" or (pixel_format=="RGBA" and not supports_alpha):
+            with nogil:
+                ret = WebPPictureImportRGBX(pic, src, stride)
+        elif pixel_format=="RGBA":
+            with nogil:
+                ret = WebPPictureImportRGBA(pic, src, stride)
+        elif pixel_format=="BGRX" or (pixel_format=="BGRA" and not supports_alpha):
+            with nogil:
+                ret = WebPPictureImportBGRX(pic, src, stride)
         else:
-            raise Exception("failed to convert picture to YUV")
-
-    #TODO: custom writer that over-allocates memory
-    cdef WebPMemoryWriter memory_writer
-    WebPMemoryWriterInit(&memory_writer)
-    pic.writer = <WebPWriterFunction> WebPMemoryWrite
-    pic.custom_ptr = <void*> &memory_writer
-    ret = WebPEncode(&config, &pic)
+            assert pixel_format=="BGRA"
+            with nogil:
+                ret = WebPPictureImportBGRA(pic, src, stride)
     if not ret:
-        raise Exception("WebPEncode failed: %s, config=%s" % (ERROR_TO_NAME.get(pic.error_code, pic.error_code), get_config_info(&config)))
-
-    cdata = memory_writer.mem[:memory_writer.size]
-    free(memory_writer.mem)
-    WebPPictureFree(&pic)
-    if config.lossless:
-        client_options["quality"] = 100
-    elif quality>=0 and quality<=100:
-        client_options["quality"] = quality
-    if alpha_int:
-        client_options["has_alpha"] = True
-    log("webp.compress ratio=%i%%, client-options=%s", 100*memory_writer.size//size, client_options)
-    if LOG_CONFIG>0:
-        log("webp.compress used config: %s", get_config_info(&config))
-    return cdata, client_options
+        WebPPictureFree(pic)
+        raise RuntimeError("WebP importing image failed: %s" % (ERROR_TO_NAME.get(pic.error_code, pic.error_code)))
+    end = monotonic()
+    log("webp %s import took %.1fms", pixel_format, 1000*(end-start))
 
 
-def selftest(full=False):
+cdef void scale_picture(WebPPicture *pic, unsigned scaled_width, unsigned int scaled_height):
+    cdef double start = monotonic()
+    with nogil:
+        ret = WebPPictureRescale(pic, scaled_width, scaled_height)
+    if not ret:
+        WebPPictureFree(pic)
+        raise RuntimeError("WebP failed to resize to %ix%i" % (scaled_width, scaled_height))
+    cdef double end = monotonic()
+    log("webp %s resizing took %.1fms", 1000*(end-start))
+
+
+cdef void to_yuv(WebPPicture *pic, WebPEncCSP csp=WEBP_YUV420):
+    cdef double start = monotonic()
+    with nogil:
+        ret = WebPPictureARGBToYUVA(pic, csp)
+    if not ret:
+        raise RuntimeError("WebPPictureARGBToYUVA failed")
+    cdef double end = monotonic()
+    log("webp subsampling ARGB to %s took %.1fms", CSP_NAMES.get(csp, csp), 1000*(end-start))
+
+
+cdef bytes webp_encode(WebPConfig *config, WebPPicture *pic):
+    cdef double start = monotonic()
+    cdef WebPMemoryWriter memory_writer
+    memset(&memory_writer, 0, sizeof(WebPMemoryWriter))
+    try:
+        #TODO: custom writer that over-allocates memory
+        WebPMemoryWriterInit(&memory_writer)
+        pic.writer = <WebPWriterFunction> WebPMemoryWrite
+        pic.custom_ptr = <void*> &memory_writer
+        with nogil:
+            ret = WebPEncode(config, pic)
+        if not ret:
+            raise RuntimeError("WebPEncode failed: %s, config=%s" % (
+                ERROR_TO_NAME.get(pic.error_code, pic.error_code), get_config_info(config)))
+        cdata = memory_writer.mem[:memory_writer.size]
+    finally:
+        if memory_writer.mem:
+            free(memory_writer.mem)
+        WebPPictureFree(pic)
+    cdef double end = monotonic()
+    log("webp encode took %.1fms", 1000*(end-start))
+    return cdata
+
+
+def selftest(full=False) -> None:
     #fake empty buffer:
-    from xpra.codecs.codec_checks import make_test_image
-    w, h = 24, 16
-    pixels = bytearray(b"\0" * w*h*4)
+    from xpra.codecs.checks import make_test_image
+    w, h = (24, 16)
     for has_alpha in (True, False):
         img = make_test_image("BGR%s" % ["X", "A"][has_alpha], w, h)
         for q in (10, 50, 90):
-            r = encode(img, quality=q, speed=50, supports_alpha=has_alpha)
+            r = encode("webp", img, typedict({"quality" : q, "speed" : 50, "alpha" : has_alpha}))
             assert len(r)>0
         #import binascii
         #print("compressed data(%s)=%s" % (has_alpha, binascii.hexlify(r)))

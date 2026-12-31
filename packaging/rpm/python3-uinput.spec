@@ -1,20 +1,30 @@
 %define _disable_source_fetch 0
+%if "%{getenv:PYTHON3}" == ""
+%global python3 python3
+%global py3rpmname python3
+%filter_provides_in %{python3_sitearch}/.*\.so$
+%filter_setup
+%else
+%global python3 %{getenv:PYTHON3}
+%global py3rpmname %(echo %{python3} | sed 's/t$/-freethreading/')
+%undefine __pythondist_requires
+%undefine __python_requires
+%define python3_sitearch %(%{python3} -Ic "from sysconfig import get_path; print(get_path('platlib').replace('/usr/local/', '/usr/'))" 2> /dev/null)
+%endif
 
-Name:           python3-uinput
-Version:        0.11.2
-Release:        6%{?dist}
+Name:           %{py3rpmname}-uinput
+Version:        1.0.1
+Release:        1%{?dist}
 Summary:        Pythonic API to the Linux uinput kernel module
 License:        GPLv3
 URL:            http://pypi.python.org/pypi/python-uinput/
-Source0:        https://pypi.python.org/packages/54/b7/be7d0e8bbbbd440fef31242974d92d4edd21eb95ed96078b18cf207c7ccb/python-uinput-0.11.2.tar.gz
+Source0:        https://files.pythonhosted.org/packages/source/p/python-uinput/python-uinput-%{version}.tar.gz
 
-BuildRequires:  python3-devel
+Requires:       %{py3rpmname}
+BuildRequires:  gcc
+BuildRequires:  %{py3rpmname}-devel
 BuildRequires:  kernel-headers
 BuildRequires:  libudev-devel
-
-
-%filter_provides_in %{python3_sitearch}/.*\.so$
-%filter_setup
 
 
 %description
@@ -24,35 +34,39 @@ which allows attaching userspace device drivers into kernel.
 
 %prep
 sha256=`sha256sum %{SOURCE0} | awk '{print $1}'`
-if [ "${sha256}" != "99392b676c77b5795b86b7d75274db33fe754fd1e06fb3d58b167c797dc47f0c" ]; then
+if [ "${sha256}" != "853697344b64df5537d4ae32ba6fbcf0515d51a9010910f5d5019959038b6eba" ]; then
 	echo "invalid checksum for %{SOURCE0}"
 	exit 1
-fi 
+fi
 %setup -q -n python-uinput-%{version}
 
 # Use unversioned .so
 sed -i "s/libudev.so.0/libudev.so/" setup.py
 
-find . -name '*.py' | xargs sed -i '1s|^#!python|#!%{__python3}|'
+find . -name '*.py' | xargs sed -i '1s|^#!python|#!%{python3}|'
 
 
 %build
-CFLAGS="$RPM_OPT_FLAGS" %{__python3} setup.py build
+CFLAGS="$RPM_OPT_FLAGS" %{python3} setup.py build
 
 
 %install
-%{__python3} setup.py install --skip-build --root %{buildroot}
+%{python3} setup.py install --skip-build --root %{buildroot}
 chmod a-x examples/*
+rm -fr %{buildroot}%{python3_sitearch}/UNKNOWN-*.egg-info
 
 
 %files
 %doc COPYING NEWS README examples
-%{python3_sitearch}/python_uinput-%{version}-py?.?.egg-info
+%{python3_sitearch}/python_uinput-%{version}-py?.*.egg-info
 %{python3_sitearch}/_libsuinput.*.so
 %{python3_sitearch}/uinput
 
 
 %changelog
+* Thu Apr 25 2024 Antoine Martin <antoine@xpra.org> - 1.0.1-1
+- new upstream release
+
 * Wed Feb 17 2021 Antoine Martin <antoine@xpra.org> - 0.11.2-6
 - verify source checksum
 

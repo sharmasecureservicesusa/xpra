@@ -1,46 +1,52 @@
-# -*- coding: utf-8 -*-
 # This file is part of Xpra.
 # Copyright (C) 2011 Serviware (Arthur Huillet, <ahuillet@serviware.com>)
-# Copyright (C) 2010-2020 Antoine Martin <antoine@xpra.org>
+# Copyright (C) 2010 Antoine Martin <antoine@xpra.org>
 # Copyright (C) 2008 Nathaniel Smith <njs@pobox.com>
 # Xpra is released under the terms of the GNU GPL v2, or, at your option, any
 # later version. See the file COPYING for details.
 
-import sys
-from time import sleep
-from threading import Event
+from typing import Any, TypeAlias
+from collections.abc import Callable, Sequence
+from time import sleep, monotonic
+from threading import Event, Lock
 from collections import deque
-from queue import Queue
+from queue import SimpleQueue
 
-from xpra.make_thread import start_thread
-from xpra.os_util import monotonic_time
-from xpra.util import notypedict, envbool, envint, typedict, AtomicInteger
-from xpra.net.compression import compressed_wrapper, Compressed
+from xpra.net.packet_type import INFO_RESPONSE, SETTING_CHANGE, STARTUP_COMPLETE
+from xpra.util.thread import start_thread
+from xpra.util.objects import AtomicInteger, notypedict
+from xpra.util.env import envbool, envint
+from xpra.net.constants import ConnectionMessage
+from xpra.net.common import Packet, PacketElement, FULL_INFO
+from xpra.net.compression import compressed_wrapper, Compressed, LevelCompressed
 from xpra.server.source.source_stats import GlobalPerformanceStatistics
-from xpra.server.source.stub_source_mixin import StubSourceMixin
+from xpra.server.source.stub import StubClientConnection
 from xpra.log import Logger
 
 log = Logger("server")
 notifylog = Logger("notify")
-bandwidthlog = Logger("bandwidth")
 
-
-BANDWIDTH_DETECTION = envbool("XPRA_BANDWIDTH_DETECTION", True)
-MIN_BANDWIDTH = envint("XPRA_MIN_BANDWIDTH", 5*1024*1024)
-AUTO_BANDWIDTH_PCT = envint("XPRA_AUTO_BANDWIDTH_PCT", 80)
-assert 1<AUTO_BANDWIDTH_PCT<=100, "invalid value for XPRA_AUTO_BANDWIDTH_PCT: %i" % AUTO_BANDWIDTH_PCT
 YIELD = envbool("XPRA_YIELD", False)
+# the maximum number of non-draw packets we will queue for a client before concluding
+# that it is not reading its connection and disconnecting it (see ping-DoS-client.py):
+# this queue holds only low-volume control / metadata packets and is normally near-empty,
+# so even a large transient burst stays well below this limit:
+MAX_SEND_BACKLOG = envint("XPRA_MAX_SEND_BACKLOG", 1000)
 
 counter = AtomicInteger()
 
+ENCODE_WORK_ITEM_TUPLE = tuple[Callable, Sequence[Any]]
+ENCODE_WORK_ITEM: TypeAlias = ENCODE_WORK_ITEM_TUPLE | None
 
-class ClientConnection(StubSourceMixin):
+
+class ClientConnection(StubClientConnection):
     """
-    This class mediates between the server class (which only knows about actual window objects and display server events)
+    This class mediates between the server class
+    (which only knows about actual window objects and display server events)
     and the client specific WindowSource instances (which only know about window ids
     and manage window pixel compression).
     It sends messages to the client via its 'protocol' instance (the network connection),
-    directly for a number of cases (cursor, sound, notifications, etc)
+    directly for a number of cases (cursor, audio, notifications, etc.)
     or on behalf of the window sources for pixel data.
 
     Strategy: if we have 'ordinary_packets' to send, send those.
@@ -52,260 +58,171 @@ class ClientConnection(StubSourceMixin):
     items are picked off by the separate 'encode' thread (see 'encode_loop')
     and added to the damage_packet_queue.
     """
+    # fired by the `suspend` server subsystem directly on this connection object:
+    __signals__ = ["suspend", "resume"]
 
-    def __init__(self, protocol, disconnect_cb, session_name,
-                 setting_changed,
-                 socket_dir, unix_socket_paths, log_disconnect, bandwidth_limit, bandwidth_detection,
-                 ):
-        global counter
+    def __init__(self, protocol, disconnect_cb: Callable, setting_changed: Callable[[str, Any], None]):
+        StubClientConnection.__init__(self)
         self.counter = counter.increase()
         self.protocol = protocol
-        self.connection_time = monotonic_time()
+        self.connection_time = monotonic()
         self.close_event = Event()
         self.disconnect = disconnect_cb
-        self.session_name = session_name
 
-        #holds actual packets ready for sending (already encoded)
-        #these packets are picked off by the "protocol" via 'next_packet()'
-        #format: packet, wid, pixels, start_send_cb, end_send_cb
-        #(only packet is required - the rest can be 0/None for clipboard packets)
-        self.packet_queue = deque()
-        # the encode work queue is used by mixins that need to encode data before sending it,
+        # holds actual packets ready for sending (already encoded)
+        # these packets are picked off by the "protocol" via 'next_packet()'
+        # format: packet, wid, pixels, start_send_cb, end_send_cb
+        # (only packet is required - the rest can be 0/None for clipboard packets)
+        self.packet_queue = deque[tuple[Packet, int, int, bool]]()
+        # the encode work queue is used by subsystem that need to encode data before sending it,
         # ie: encodings and clipboard
-        #this queue will hold functions to call to compress data (pixels, clipboard)
-        #items placed in this queue are picked off by the "encode" thread,
-        #the functions should add the packets they generate to the 'packet_queue'
-        self.encode_work_queue = None
+        # this queue will hold functions to call to compress data (pixels, clipboard)
+        # items placed in this queue are picked off by the "encode" thread,
+        # the functions should add the packets they generate to the 'packet_queue'
+        self.encode_work_queue: SimpleQueue[ENCODE_WORK_ITEM] = SimpleQueue()
         self.encode_thread = None
-        self.ordinary_packets = []
-        self.socket_dir = socket_dir
-        self.unix_socket_paths = unix_socket_paths
-        self.log_disconnect = log_disconnect
+        self.encode_thread_lock = Lock()
+        # functions to call from the encode thread when closing,
+        # once every subsystem has queued the encoding work it needed:
+        self.encode_at_end: list[tuple[Callable, Sequence[Any]]] = []
+        self.ordinary_packets: list[tuple[Packet, bool, bool]] = []
+        self.send_backlog_exceeded = False
 
+        self.suspended = False
         self.setting_changed = setting_changed
-        # network constraints:
-        self.server_bandwidth_limit = bandwidth_limit
-        self.bandwidth_detection = bandwidth_detection
+        self.queue_encode: Callable[[ENCODE_WORK_ITEM], None] = self.start_queue_encode
 
-    def run(self):
+        def suspend() -> None:
+            self.suspended = True
+
+        def resume() -> None:
+            self.suspended = False
+
+        self.connect("suspend", suspend)
+        self.connect("resume", resume)
+
+    def enable_connection(self) -> None:
         # ready for processing:
-        self.queue_encode = self.start_queue_encode
         self.protocol.set_packet_source(self.next_packet)
 
     def __repr__(self) -> str:
-        return  "%s(%i : %s)" % (type(self).__name__, self.counter, self.protocol)
+        classname = type(self).__name__
+        return f"{classname}({self.counter} : {self.protocol})"
 
-    def init_state(self):
-        self.hello_sent = False
-        self.info_namespace = False
-        self.share = False
-        self.lock = False
-        self.control_commands = ()
-        self.xdg_menu_update = False
-        self.bandwidth_limit = self.server_bandwidth_limit
-        self.soft_bandwidth_limit = self.bandwidth_limit
-        self.bandwidth_warnings = True
-        self.bandwidth_warning_time = 0
-        self.client_connection_data = {}
-        self.adapter_type = ""
-        self.jitter = 0
-        #what we send back in hello packet:
-        self.ui_client = True
-        self.wants_aliases = True
-        self.wants_encodings = True
-        self.wants_versions = True
-        self.wants_features = True
-        self.wants_display = True
-        self.wants_events = False
-        self.wants_default_cursor = False
-        #these statistics are shared by all WindowSource instances:
+    def init_state(self) -> None:
+        self.hello_sent = 0.0
+        self.wants: list[str] = []
+        # these statistics are shared by all WindowSource instances:
         self.statistics = GlobalPerformanceStatistics()
 
-
     def is_closed(self) -> bool:
-        return self.close_event.isSet()
+        return self.close_event.is_set()
 
-    def cleanup(self):
-        log("%s.close()", self)
+    def cleanup(self) -> None:
+        log("%s.cleanup()", self)
         self.close_event.set()
+        self.stop_encode_thread()
         self.protocol = None
         self.statistics.reset(0)
 
+    def compressed_wrapper(self, datatype, data, **kwargs) -> Compressed | LevelCompressed:
+        # set compression flags based on self.lz4:
+        kw = {"lz4": getattr(self, "lz4", False)}
+        kw.update(kwargs)
+        return compressed_wrapper(datatype, data, can_inline=False, **kw)
 
-    def may_notify(self, *args, **kwargs):
-        #fugly workaround,
-        #MRO is depth first and would hit the default implementation
-        #instead of the mixin unless we force it:
-        notification_mixin = sys.modules.get("xpra.server.source.notification_mixin")
-        if notification_mixin and isinstance(self, notification_mixin.NotificationMixin):
-            notification_mixin.NotificationMixin.may_notify(self, *args, **kwargs)
-
-
-    def compressed_wrapper(self, datatype, data, min_saving=128):
-        if self.zlib or self.lz4 or self.lzo:
-            cw = compressed_wrapper(datatype, data, zlib=self.zlib, lz4=self.lz4, lzo=self.lzo, can_inline=False)
-            if len(cw)+min_saving<=len(data):
-                #the compressed version is smaller, use it:
-                return cw
-            #skip compressed version: fall through
-        #we can't compress, so at least avoid warnings in the protocol layer:
-        return Compressed(datatype, data, can_inline=True)
-
-
-    def update_bandwidth_limits(self):
-        if not self.bandwidth_detection:
-            return
-        mmap_size = getattr(self, "mmap_size", 0)
-        if mmap_size>0:
-            return
-        #calculate soft bandwidth limit based on send congestion data:
-        bandwidth_limit = 0
-        if BANDWIDTH_DETECTION:
-            bandwidth_limit = self.statistics.avg_congestion_send_speed
-            bandwidthlog("avg_congestion_send_speed=%s", bandwidth_limit)
-            if bandwidth_limit>20*1024*1024:
-                #ignore congestion speed if greater 20Mbps
-                bandwidth_limit = 0
-        if (self.bandwidth_limit or 0)>0:
-            #command line options could overrule what we detect?
-            bandwidth_limit = min(self.bandwidth_limit, bandwidth_limit)
-        if bandwidth_limit>0:
-            bandwidth_limit = max(MIN_BANDWIDTH, bandwidth_limit)
-        self.soft_bandwidth_limit = bandwidth_limit
-        bandwidthlog("update_bandwidth_limits() bandwidth_limit=%s, soft bandwidth limit=%s",
-                     self.bandwidth_limit, bandwidth_limit)
-        #figure out how to distribute the bandwidth amongst the windows,
-        #we use the window size,
-        #(we should use the number of bytes actually sent: framerate, compression, etc..)
-        window_weight = {}
-        for wid, ws in self.window_sources.items():
-            weight = 0
-            if not ws.suspended:
-                ww, wh = ws.window_dimensions
-                #try to reserve bandwidth for at least one screen update,
-                #and add the number of pixels damaged:
-                weight = ww*wh + ws.statistics.get_damage_pixels()
-            window_weight[wid] = weight
-        bandwidthlog("update_bandwidth_limits() window weights=%s", window_weight)
-        total_weight = max(1, sum(window_weight.values()))
-        for wid, ws in self.window_sources.items():
-            if bandwidth_limit==0:
-                ws.bandwidth_limit = 0
-            else:
-                weight = window_weight.get(wid, 0)
-                ws.bandwidth_limit = max(MIN_BANDWIDTH//10, bandwidth_limit*weight//total_weight)
-
-
-    def parse_client_caps(self, c : typedict):
-        #general features:
-        self.info_namespace = c.boolget("info-namespace")
-        self.share = c.boolget("share")
-        self.lock = c.boolget("lock")
-        self.control_commands = c.strtupleget("control_commands")
-        self.xdg_menu_update = c.boolget("xdg-menu-update")
-        bandwidth_limit = c.intget("bandwidth-limit", 0)
-        server_bandwidth_limit = self.server_bandwidth_limit
-        if self.server_bandwidth_limit is None:
-            server_bandwidth_limit = self.get_socket_bandwidth_limit() or bandwidth_limit
-        self.bandwidth_limit = min(server_bandwidth_limit, bandwidth_limit)
-        if self.bandwidth_detection:
-            self.bandwidth_detection = c.boolget("bandwidth-detection", True)
-        self.client_connection_data = c.dictget("connection-data", {})
-        ccd = typedict(self.client_connection_data)
-        self.adapter_type = ccd.strget("adapter-type", "")
-        self.jitter = ccd.intget("jitter", 0)
-        bandwidthlog("server bandwidth-limit=%s, client bandwidth-limit=%s, value=%s, detection=%s",
-                     server_bandwidth_limit, bandwidth_limit, self.bandwidth_limit, self.bandwidth_detection)
-
-        if getattr(self, "mmap_size", 0)>0:
-            log("mmap enabled, ignoring bandwidth-limit")
-            self.bandwidth_limit = 0
-
-    def get_socket_bandwidth_limit(self) -> int:
-        p = self.protocol
-        if not p:
-            return 0
-        #auto-detect:
-        pinfo = p.get_info()
-        socket_speed = pinfo.get("socket", {}).get("device", {}).get("speed")
-        if not socket_speed:
-            return 0
-        bandwidthlog("get_socket_bandwidth_limit() socket_speed=%s", socket_speed)
-        #auto: use 80% of socket speed if we have it:
-        return socket_speed*AUTO_BANDWIDTH_PCT//100 or 0
-
-
-    def startup_complete(self):
+    def startup_complete(self) -> None:
         log("startup_complete()")
-        self.send("startup-complete")
+        self.send(STARTUP_COMPLETE)
 
-
-    #
     # The encode thread loop management:
     #
-    def start_queue_encode(self, item):
-        #start the encode work queue:
-        #holds functions to call to compress data (pixels, clipboard)
-        #items placed in this queue are picked off by the "encode" thread,
-        #the functions should add the packets they generate to the 'packet_queue'
-        self.encode_work_queue = Queue()
-        self.queue_encode = self.encode_work_queue.put
-        self.queue_encode(item)
-        self.encode_thread = start_thread(self.encode_loop, "encode")
+    def start_queue_encode(self, item: ENCODE_WORK_ITEM) -> None:
+        # start the encode work queue:
+        # holds functions to call to compress data (pixels, clipboard)
+        # items placed in this queue are picked off by the "encode" thread,
+        # the functions should add the packets they generate to the 'packet_queue'
+        # this can be called concurrently from more than one thread,
+        # and we must only ever start a single encode thread:
+        # threads that got here with a stale `queue_encode` reference
+        # just queue their item, in the order in which they acquire the lock
+        put = self.encode_work_queue.put
+        with self.encode_thread_lock:
+            if not self.encode_thread:
+                self.encode_thread = start_thread(self.encode_loop, "encode")
+                self.queue_encode = put
+            put(item)
 
     def encode_queue_size(self) -> int:
-        ewq = self.encode_work_queue
-        if ewq is None:
-            return 0
-        return ewq.qsize()
+        return self.encode_work_queue.qsize()
 
-    def call_in_encode_thread(self, *fn_and_args):
+    def call_in_encode_thread(self, fn: Callable, *args) -> None:
         """
             This is used by WindowSource to queue damage processing to be done in the 'encode' thread.
             The 'encode_and_send_cb' will then add the resulting packet to the 'packet_queue' via 'queue_packet'.
+            Every item queued here is guaranteed to be called, even when closing:
+            the callbacks own the resources they are given (images, encoders, etc)
+            and are responsible for checking if the work is still needed - see `is_cancelled`.
         """
-        self.statistics.compression_work_qsizes.append((monotonic_time(), self.encode_queue_size()))
-        self.queue_encode(fn_and_args)
+        self.statistics.compression_work_qsizes.append((monotonic(), self.encode_queue_size()))
+        self.queue_encode((fn, args))
 
-    def queue_packet(self, packet, wid=0, pixels=0,
-                     start_send_cb=None, end_send_cb=None, fail_cb=None, wait_for_more=False):
+    def call_in_encode_thread_at_end(self, fn: Callable, *args) -> None:
+        """
+            Queue a function to be called from the 'encode' thread when this connection is closed,
+            after every subsystem has been cleaned up and has queued all of its encoding work.
+            This is how the resources shared with the encoders are released:
+            the cuda context and the mmap areas can only be freed
+            once the encode thread has finished using them.
+        """
+        self.encode_at_end.append((fn, args))
+
+    def stop_encode_thread(self) -> None:
+        # this subsystem is always the first one in `CC_BASES` and the subsystems
+        # are cleaned up in reverse order, so we get here last:
+        # all the other subsystems have queued the encoding work they needed,
+        # which makes it safe to run the deferred cleanups and to add the end of queue marker
+        at_end = self.encode_at_end
+        self.encode_at_end = []
+        for fn, args in at_end:
+            self.queue_encode((fn, args))
+        self.queue_encode(None)
+
+    def queue_packet(self, packet: Packet, wid=0, pixels=0,
+                     wait_for_more=False) -> None:
         """
             Add a new 'draw' packet to the 'packet_queue'.
             Note: this code runs in the non-ui thread
         """
-        now = monotonic_time()
+        now = monotonic()
         self.statistics.packet_qsizes.append((now, len(self.packet_queue)))
-        if wid>0:
+        if wid > 0:
             self.statistics.damage_packet_qpixels.append(
-                (now, wid, sum(x[2] for x in tuple(self.packet_queue) if x[1]==wid))
-                )
-        self.packet_queue.append((packet, wid, pixels, start_send_cb, end_send_cb, fail_cb, wait_for_more))
-        p = self.protocol
-        if p:
+                (now, wid, sum(x[2] for x in tuple(self.packet_queue) if x[1] == wid))
+            )
+        self.packet_queue.append((packet, wid, pixels, wait_for_more))
+        if p := self.protocol:
             p.source_has_more()
 
-    def encode_loop(self):
+    def encode_loop(self) -> None:
         """
             This runs in a separate thread and calls all the function callbacks
             which are added to the 'encode_work_queue'.
             Must run until we hit the end of queue marker,
-            to ensure all the queued items get called,
-            those that are marked as optional will be skipped when is_closed()
+            to ensure all the queued items get called:
+            the callbacks are the ones deciding if the work is still needed,
+            since they are the ones owning the resources that must be released.
         """
         while True:
-            fn_and_args = self.encode_work_queue.get(True)
-            if fn_and_args is None:
-                return              #empty marker
-            #some function calls are optional and can be skipped when closing:
-            #(but some are not, like encoder clean functions)
-            optional_when_closing = fn_and_args[0]
-            if optional_when_closing and self.is_closed():
-                continue
+            item = self.encode_work_queue.get(True)
+            if item is None:
+                return  # empty marker
+            fn, args = item
             try:
-                fn_and_args[1](*fn_and_args[2:])
+                fn(*args)
             except Exception as e:
                 if self.is_closed():
-                    log("ignoring encoding error in %s as source is already closed:", fn_and_args[0])
+                    log("ignoring encoding error calling %s because the source is already closed:", item)
                     log(" %s", e)
                 else:
                     log.error("Error during encoding:", exc_info=True)
@@ -315,94 +232,67 @@ class ClientConnection(StubSourceMixin):
 
     ######################################################################
     # network:
-    def next_packet(self):
+    def next_packet(self) -> tuple[Packet, bool, bool]:
         """ Called by protocol.py when it is ready to send the next packet """
-        packet, start_send_cb, end_send_cb, fail_cb = None, None, None, None
-        synchronous, have_more, will_have_more = True, False, False
-        if not self.is_closed():
-            if self.ordinary_packets:
-                packet, synchronous, fail_cb, will_have_more = self.ordinary_packets.pop(0)
-            elif self.packet_queue:
-                packet, _, _, start_send_cb, end_send_cb, fail_cb, will_have_more = self.packet_queue.popleft()
-            have_more = packet is not None and (self.ordinary_packets or self.packet_queue)
-        return packet, start_send_cb, end_send_cb, fail_cb, synchronous, have_more, will_have_more
+        if self.is_closed():
+            return Packet("closed"), False, False
+        synchronous = True
+        more = False
+        if self.ordinary_packets:
+            packet, synchronous, more = self.ordinary_packets.pop(0)
+        elif self.packet_queue:
+            packet, _, _, more = self.packet_queue.popleft()
+        else:
+            packet = Packet("none")
+        if not more:
+            more = bool(packet) and bool(self.ordinary_packets or self.packet_queue)
+        return packet, synchronous, more
 
-    def send(self, *parts, **kwargs):
+    def send(self, packet_type: str, *parts: PacketElement, **kwargs) -> None:
         """ This method queues non-damage packets (higher priority) """
-        synchronous = kwargs.get("synchronous", True)
-        will_have_more = kwargs.get("will_have_more", not synchronous)
-        fail_cb = kwargs.get("fail_cb", None)
-        p = self.protocol
-        if p:
-            self.ordinary_packets.append((parts, synchronous, fail_cb, will_have_more))
+        synchronous = bool(kwargs.get("synchronous", True))
+        will_have_more = bool(kwargs.get("will_have_more", not synchronous))
+        if p := self.protocol:
+            if len(self.ordinary_packets) >= MAX_SEND_BACKLOG:
+                # the client is not draining its connection: stop queueing and disconnect it,
+                # otherwise this list would grow without bound (a trivial memory DoS)
+                if not self.send_backlog_exceeded:
+                    self.send_backlog_exceeded = True
+                    log.warn("Warning: client %i is not reading its connection", self.counter)
+                    log.warn(" the send queue has reached %i packets, disconnecting it", MAX_SEND_BACKLOG)
+                    p.idle_add(self.disconnect, ConnectionMessage.CONNECTION_ERROR, "send queue overflow")
+                return
+            packet = Packet(packet_type, *parts)
+            self.ordinary_packets.append((packet, synchronous, will_have_more))
             p.source_has_more()
 
-    def send_more(self, *parts, **kwargs):
+    def send_more(self, packet_type: str, *parts: PacketElement, **kwargs) -> None:
         kwargs["will_have_more"] = True
-        self.send(*parts, **kwargs)
+        self.send(packet_type, *parts, **kwargs)
 
-    def send_async(self, *parts, **kwargs):
+    def send_async(self, packet_type: str, *parts: PacketElement, **kwargs) -> None:
         kwargs["synchronous"] = False
         kwargs["will_have_more"] = False
-        self.send(*parts, **kwargs)
-
+        self.send(packet_type, *parts, **kwargs)
 
     ######################################################################
     # info:
-    def get_info(self) -> dict:
+    def get_info(self) -> dict[str, Any]:
+        if not FULL_INFO:
+            return {"protocol": "xpra"}
         info = {
-                "protocol"          : "xpra",
-                "connection_time"   : int(self.connection_time),
-                "elapsed_time"      : int(monotonic_time()-self.connection_time),
-                "counter"           : self.counter,
-                "hello-sent"        : self.hello_sent,
-                "jitter"            : self.jitter,
-                "adapter-type"      : self.adapter_type,
-                "bandwidth-limit"   : {
-                    "detection"     : self.bandwidth_detection,
-                    "actual"        : self.soft_bandwidth_limit or 0,
-                    }
-                }
-        p = self.protocol
-        if p:
-            info.update({
-                         "connection"       : p.get_info(),
-                         })
-        info.update(self.get_features_info())
+            "protocol": "xpra",
+            "connection_time": int(self.connection_time),
+            "elapsed_time": int(monotonic() - self.connection_time),
+            "counter": self.counter,
+            "hello-sent": bool(self.hello_sent),
+        }
+        if p := self.protocol:
+            info["connection"] = p.get_info()
         return info
 
-    def get_features_info(self) -> dict:
-        info = {
-            "lock"  : bool(self.lock),
-            "share" : bool(self.share),
-            }
-        return info
+    def send_info_response(self, info: dict) -> None:
+        self.send_async(INFO_RESPONSE, notypedict(info))
 
-
-    def send_info_response(self, info):
-        self.send_async("info-response", notypedict(info))
-
-
-    def send_setting_change(self, setting, value):
-        #we always subclass InfoMixin which defines "client_setting_change":
-        if self.client_setting_change:
-            self.send_more("setting-change", setting, value)
-
-
-    def send_server_event(self, *args):
-        if self.wants_events:
-            self.send_more("server-event", *args)
-
-
-    def set_deflate(self, level : int):
-        self.send("set_deflate", level)
-
-
-    def send_client_command(self, *args):
-        if self.hello_sent:
-            self.send_more("control", *args)
-
-
-    def rpc_reply(self, *args):
-        if self.hello_sent:
-            self.send("rpc-reply", *args)
+    def send_setting_change(self, setting: str, value: PacketElement) -> None:
+        self.send_more(SETTING_CHANGE, setting, value)

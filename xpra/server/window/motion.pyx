@@ -1,19 +1,21 @@
 # -*- coding: utf-8 -*-
 # This file is part of Xpra.
-# Copyright (C) 2016-2020 Antoine Martin <antoine@xpra.org>
+# Copyright (C) 2016 Antoine Martin <antoine@xpra.org>
 # Xpra is released under the terms of the GNU GPL v2, or, at your option, any
 # later version. See the file COPYING for details.
 
-#cython: auto_pickle=False, boundscheck=False, wraparound=False, cdivision=True, language_level=3
+#cython: boundscheck=False, wraparound=False
 
 import struct
 
-from xpra.util import envbool, repr_ellipsized, csv
+from xpra.util.env import envbool
+from xpra.util.str_fn import repr_ellipsized, csv
 from xpra.log import Logger
 log = Logger("encoding", "scroll")
 
-from xpra.buffers.membuf cimport memalign, object_as_buffer, xxh3      #pylint: disable=syntax-error
-from xpra.rectangle import rectangle
+from xpra.buffers.membuf cimport memalign, memfree, buffer_context  # pylint: disable=syntax-error
+from xpra.buffers.xxh cimport xxh3
+from xpra.util.rectangle import rectangle
 
 
 cdef int DEBUG = envbool("XPRA_SCROLL_DEBUG", False)
@@ -26,20 +28,17 @@ from libc.string cimport memset
 
 MIN_LINE_COUNT = 2
 
-def h(v):
+def h(v) -> str:
     return hex(v)[2:].rstrip("L")
 
 cdef inline uint64_t hashtoint64(s):
     return <uint64_t> struct.unpack(b"@L", s)[0]
 
-cdef da(uint64_t *a, uint16_t l):
-    return repr_ellipsized(csv(h(a[i]) for i in range(l)))
+cdef str da(uint64_t *a, uint16_t l):
+    return repr_ellipsized(csv([h(a[i]) for i in range(l)]))
 
-cdef dd(uint16_t *d, uint16_t l):
-    return csv(h(d[i]) for i in range(l))
-
-
-assert sizeof(uint64_t)==64//8, "uint64_t is not 64-bit: %i!" % sizeof(uint64_t)
+cdef str dd(uint16_t *d, uint16_t l):
+    return csv([h(d[i]) for i in range(l)])
 
 
 cdef class ScrollData:
@@ -65,9 +64,9 @@ cdef class ScrollData:
         return "ScrollDistances(%ix%i)" % (self.width, self.height)
 
     #only used by the unit tests:
-    def test_update(self, arr):
+    def test_update(self, arr) -> None:
         if self.a1:
-            free(self.a1)
+            memfree(self.a1)
             self.a1 = NULL
         if self.a2:
             self.a1 = self.a2
@@ -75,11 +74,13 @@ cdef class ScrollData:
         cdef uint16_t l = len(arr)
         cdef size_t asize = l*(sizeof(uint64_t))
         self.a2 = <uint64_t*> memalign(asize)
-        assert self.a2!=NULL, "checksum memory allocation failed"
+        if self.a2==NULL:
+            raise MemoryError(f"failed to allocate {asize} bytes for the checksums")
         for i,v in enumerate(arr):
             self.a2[i] = <uint64_t> abs(v)
 
-    def update(self, pixels, int16_t x, int16_t y, uint16_t width, uint16_t height, uint32_t rowstride, uint8_t bpp=4):
+    def update(self, pixels, int16_t x, int16_t y, uint16_t width, uint16_t height,
+               uint32_t rowstride, uint8_t bpp=4) -> None:
         """
             Add a new image to compare with,
             checksum its rows into a2,
@@ -87,45 +88,56 @@ cdef class ScrollData:
         """
         if DEBUG:
             log("%s.update%s a1=%#x, a2=%#x, distances=%#x, current size: %ix%i", self, (repr_ellipsized(pixels), x, y, width, height, rowstride, bpp), <uintptr_t> self.a1, <uintptr_t> self.a2, <uintptr_t> self.distances, self.width, self.height)
-        assert width>0 and height>0, "invalid dimensions: %ix%i" % (width, height)
-        #scroll area can move within the window:
-        self.x = x
-        self.y = y
-        #but cannot change size (checksums would not match):
-        if height!=self.height or width!=self.width:
+        if width==0 or height==0:
+            raise ValueError("invalid dimensions: %ix%i" % (width, height))
+        #the checksums are indexed relative to the origin of the region
+        #they were calculated for, and `encode_scrolling` emits the scroll
+        #rectangles relative to the origin of the new one:
+        #so only regions sharing the same geometry can be compared.
+        #(the data could be re-used after a move, but that means tracking
+        # the geometry `a1` belongs to, and invalidating its rows too)
+        if x!=self.x or y!=self.y or width!=self.width or height!=self.height:
             if self.a1!=NULL or self.a2!=NULL or self.distances!=NULL:
-                log("new image size: %ix%i (was %ix%i), clearing reference checksums", width, height, self.width, self.height)
+                log("new image geometry: %ix%i at %i,%i (was %ix%i at %i,%i), clearing reference checksums",
+                    width, height, x, y, self.width, self.height, self.x, self.y)
                 self.free()
+            self.x = x
+            self.y = y
             self.width = width
             self.height = height
         #this is a new picture, shift a2 into a1 if we have it:
         if self.a1:
-            free(self.a1)
+            memfree(self.a1)
             self.a1 = NULL
         if self.a2:
             self.a1 = self.a2
             self.a2 = NULL
+        cdef size_t row_len = width*bpp
         #allocate new checksum array:
         assert self.a2==NULL
         cdef size_t asize = height*(sizeof(uint64_t))
         self.a2 = <uint64_t*> memalign(asize)
-        assert self.a2!=NULL, "checksum memory allocation failed"
+        if self.a2==NULL:
+            raise MemoryError(f"failed to allocate {asize} bytes for the checksums")
         #checksum each line of the pixel array:
-        cdef uint8_t *buf = NULL
-        cdef Py_ssize_t buf_len = 0
-        cdef Py_ssize_t min_buf_len = rowstride*height
-        assert object_as_buffer(pixels, <const void**> &buf, &buf_len)==0
-        assert buf_len>=0 and buf_len>=min_buf_len, "buffer length=%i is too small for %ix%i with rowstride %i, should be %i" % (buf_len, width, height, rowstride, min_buf_len)
-        cdef size_t row_len = width*bpp
-        assert row_len<=rowstride, "invalid row length: %ix%i=%i but rowstride is %i" % (width, bpp, width*bpp, rowstride)
+        cdef Py_ssize_t min_buf_len = <Py_ssize_t> rowstride*height
         cdef uint64_t *a2 = self.a2
         cdef uint16_t i
-        with nogil:
-            for i in range(height):
-                a2[i] = <uint64_t> xxh3(buf, row_len)
-                buf += rowstride
+        cdef uint8_t *buf
+        with buffer_context(pixels) as bc:
+            buf = <uint8_t*> (<uintptr_t> int(bc))
+            if len(bc)<min_buf_len:
+                raise ValueError("buffer length=%i is too small for %ix%i with rowstride %i, should be %i" % (
+                    len(bc), width, height, rowstride, min_buf_len))
+            if row_len>rowstride:
+                raise ValueError("invalid row length: %ix%i=%i but rowstride is %i" % (width, bpp, width*bpp, rowstride))
+            with nogil:
+                for i in range(height):
+                    a2[i] = xxh3(buf, row_len)
+                    buf += rowstride
 
-    def calculate(self, uint16_t max_distance=1000):
+
+    def calculate(self, uint16_t max_distance=1000) -> None:
         """
             Find all the scroll distances
             that would move lines from a1 to a2.
@@ -140,11 +152,12 @@ cdef class ScrollData:
         cdef uint64_t *a2 = self.a2
         cdef uint16_t l = self.height
         cdef uint16_t y1, y2
-        cdef uint16_t miny=0, maxy=0
+        cdef uint16_t miny, maxy
         cdef uint64_t a2v
         if self.distances==NULL:
             self.distances = <uint16_t*> memalign(2*l*sizeof(uint16_t))
-            assert self.distances!=NULL, "distance memory allocation failed"
+            if self.distances==NULL:
+                raise MemoryError(f"failed to allocate memory for the distances of {l} lines")
         cdef uint32_t matches = 0
         with nogil:
             memset(self.distances, 0, 2*l*sizeof(uint16_t))
@@ -173,7 +186,7 @@ cdef class ScrollData:
             log(" a2=%s", da(self.a2, l))
             log(" %i matches, distances=%s", matches, dd(self.distances, l*2))
 
-    def get_scroll_values(self, uint16_t min_hits=2):
+    def get_scroll_values(self, uint16_t min_hits=2) -> tuple[dict, dict]:
         """
             Return two dictionaries that describe how to go from a1 to a2.
             * scrolls dictionary contains scroll definitions
@@ -184,16 +197,18 @@ cdef class ScrollData:
             return None
         cdef uint16_t m_arr[MAX_MATCHES]    #number of hits
         cdef int16_t s_arr[MAX_MATCHES]     #scroll distance
-        cdef int16_t i
+        #these must be able to hold `2*height`:
+        cdef int i
         cdef uint8_t j
-        cdef int16_t low = 0                #the lowest match value
-        cdef int16_t matches
+        cdef int low = 0                    #the lowest match value
+        cdef int matches
         cdef uint16_t* distances = self.distances
         cdef uint16_t l = self.height
         cdef size_t asize = l*sizeof(uint8_t)
         #use a temporary buffer to track the lines we have already dealt with:
         cdef uint8_t *line_state = <uint8_t*> malloc(asize)
-        assert line_state!=NULL, "state map memory allocation failed"
+        if line_state==NULL:
+            raise MemoryError(f"failed to allocate {asize} bytes for the state map")
         #find the best values (highest match count):
         with nogil:
             memset(line_state, 0, asize)
@@ -225,7 +240,7 @@ cdef class ScrollData:
         if DEBUG:
             log("scroll hits=%s", dict(reversed(sorted(scroll_hits.items()))))
         #return a dict with the scroll distance as key,
-        #and the list of matching lines in a dictionary:
+        #and the list of matching lines as value:
         # {line-start : count, ..}
         cdef uint16_t start = 0, count = 0
         try:
@@ -255,7 +270,7 @@ cdef class ScrollData:
             free(line_state)
         return scrolls, line_defs
 
-    cdef match_distance(self, uint8_t *line_state, int16_t distance, const uint8_t min_line_count):
+    cdef dict match_distance(self, uint8_t *line_state, int16_t distance, const uint8_t min_line_count):
         """
             find the lines that match the given scroll distance,
             return a dictionary with the starting line as key
@@ -304,7 +319,7 @@ cdef class ScrollData:
         return line_defs
 
 
-    def invalidate(self, int16_t x, int16_t y, uint16_t w, uint16_t h):
+    def invalidate(self, int16_t x, int16_t y, uint16_t w, uint16_t h) -> None:
         if self.a2==NULL:
             #nothing to invalidate!
             return
@@ -332,8 +347,7 @@ cdef class ScrollData:
             log("invalidating whole scroll data as only %i of it remains valid", 100*nonzero//rect.height)
             self.free()
 
-
-    def get_best_match(self):
+    def get_best_match(self) -> tuple[int, int]:
         if self.a1==NULL or self.a2==NULL:
             return 0, 0
         cdef uint16_t max_hits = 0
@@ -349,16 +363,19 @@ cdef class ScrollData:
     def __dealloc__(self):
         self.free()
 
-    def free(self):
+    def free(self) -> None:
+        # all three arrays come from `memalign`, which is `_aligned_malloc` on win32:
+        # those pointers are offset into their heap block and calling `free` on them
+        # corrupts the heap, so they must go back through `memfree`
         cdef void* ptr = <void*> self.distances
         if ptr:
             self.distances = NULL
-            free(ptr)
+            memfree(ptr)
         ptr = <void*> self.a1
         if ptr:
             self.a1 = NULL
-            free(ptr)
+            memfree(ptr)
         ptr = <void*> self.a2
         if ptr:
             self.a2 = NULL
-            free(ptr)
+            memfree(ptr)

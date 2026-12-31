@@ -1,14 +1,13 @@
 #!/usr/bin/env python3
 # This file is part of Xpra.
-# Copyright (C) 2011-2017 Antoine Martin <antoine@xpra.org>
+# Copyright (C) 2011 Antoine Martin <antoine@xpra.org>
 # Xpra is released under the terms of the GNU GPL v2, or, at your option, any
 # later version. See the file COPYING for details.
 
 import unittest
 import random
+from time import monotonic
 
-from xpra.os_util import monotonic_time
-from xpra.util import iround
 try:
     from xpra.server import cystats
 except ImportError:
@@ -19,7 +18,7 @@ class TestCystats(unittest.TestCase):
 
     def test_calculate_timesize_weighted_average(self):
         #event_time, size, elapsed_time
-        now = monotonic_time()
+        now = monotonic()
         sample_size = 1000
         data = []
         ts = now - sample_size
@@ -36,12 +35,12 @@ class TestCystats(unittest.TestCase):
             v = [(now, i*x, x) for i in range(1, 1000)]
             a, ra = cystats.calculate_size_weighted_average(v)
             #but we need to round to an int to compare
-            self.assertEqual(x, iround(a), "average should be %i, got %i" % (x, a))
-            self.assertEqual(x, iround(ra), "recent average should be %i, got %i" % (x, ra))
+            self.assertEqual(x, round(a), "average should be %i, got %i" % (x, a))
+            self.assertEqual(x, round(ra), "recent average should be %i, got %i" % (x, ra))
         def t(v, ea, era):
             a, ra = cystats.calculate_size_weighted_average(v)
-            self.assertEqual(iround(a), iround(ea), "average should be %s, got %s" % (iround(ea), iround(a)))
-            self.assertEqual(iround(ra), iround(era), "recent average should be %s, got %s" % (iround(era), iround(ra)))
+            self.assertEqual(round(a), round(ea), "average should be %s, got %s" % (round(ea), round(a)))
+            self.assertEqual(round(ra), round(era), "recent average should be %s, got %s" % (round(era), round(ra)))
         #an old record won't make any difference
         #compared with one that was taken just now:
         for v in (1, 10, 1000):
@@ -62,10 +61,10 @@ class TestCystats(unittest.TestCase):
         v = [(now, 100*1000, 1000), (now, 50*1000, 1000)]
         a, ra = cystats.calculate_size_weighted_average(v)
         #recent is the same as "normal" average:
-        self.assertEqual(iround(a), iround(ra))
+        self.assertEqual(round(a), round(ra))
         self.assertGreater(a, 75)
         #real data:
-        T = monotonic_time()
+        T = monotonic()
         v =[(T-21.557095, 157684, 9110), (T-22.23345, 3744, 1279), (T-22.376621, 3744, 706),
             (T-22.515456, 3744, 1302), (T-23.013887, 78, 1342), (T-43.707768, 78, 920),
             (T-44.043399, 78, 1558), (T-44.046686, 78, 1119), (T-44.048169, 78, 1007),
@@ -90,7 +89,7 @@ class TestCystats(unittest.TestCase):
         self.assertGreater(ra, min_v)
 
     def test_calculate_time_weighted_average(self):
-        now = monotonic_time()
+        now = monotonic()
         sample_size = 100
         data = []
         t = now - sample_size

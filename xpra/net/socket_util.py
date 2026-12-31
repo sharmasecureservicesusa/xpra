@@ -1,44 +1,52 @@
 # This file is part of Xpra.
-# Copyright (C) 2017-2021 Antoine Martin <antoine@xpra.org>
+# Copyright (C) 2017 Antoine Martin <antoine@xpra.org>
 # Xpra is released under the terms of the GNU GPL v2, or, at your option, any
 # later version. See the file COPYING for details.
 
 import os.path
 import socket
-from time import sleep
+from time import sleep, monotonic
+from selectors import DefaultSelector, EVENT_READ
 from ctypes import Structure, c_uint8, sizeof
+from typing import Any, Final
+from collections.abc import Iterable, Callable, Sequence
+from importlib.util import find_spec
+from dataclasses import dataclass
 
-from xpra.scripts.config import InitException, InitExit, TRUE_OPTIONS
-from xpra.exit_codes import (
-    EXIT_SSL_FAILURE, EXIT_SSL_CERTIFICATE_VERIFY_FAILURE,
-    EXIT_SERVER_ALREADY_EXISTS, EXIT_SOCKET_CREATION_ERROR,
-    )
-from xpra.net.bytestreams import set_socket_timeout, pretty_socket
+from xpra.common import noerr, SizedBuffer, noop
+from xpra.config import InitException, InitExit
+from xpra.exit_codes import ExitCode
+from xpra.net.constants import DEFAULT_PORT, DEFAULT_PORTS, ABSTRACT_SOCKET_PREFIX, AUTO_ABSTRACT_SOCKET, SocketState
+from xpra.net.bytestreams import set_socket_timeout, SocketConnection, SOCKET_TIMEOUT
+from xpra.net.common import pretty_socket
 from xpra.os_util import (
-    getuid, get_username_for_uid, get_groups, get_group_id,
-    path_permission_info, monotonic_time, umask_context, WIN32, OSX, POSIX,
-    parse_encoded_bin_data,
-    )
-from xpra.util import (
-    envint, envbool, csv, parse_simple_dict,
-    ellipsizer,
-    DEFAULT_PORT,
-    )
-from xpra.make_thread import start_thread
+    getuid, get_username_for_uid, get_groups, get_group_id, gi_import, get_xpra_group,
+    WIN32, OSX, POSIX,
+)
+from xpra.util.io import path_permission_info, umask_context, is_writable
+from xpra.util.str_fn import csv, memoryview_to_bytes
+from xpra.util.parsing import parse_simple_dict, split_dict_str, TRUE_OPTIONS
+from xpra.util.env import envint, envbool, SilenceWarningsContext
+from xpra.util.thread import start_thread
 
-#what timeout value to use on the socket probe attempt:
+# pylint: disable=import-outside-toplevel
+
+# what timeout value to use on the socket probe attempt:
 WAIT_PROBE_TIMEOUT = envint("XPRA_WAIT_PROBE_TIMEOUT", 6)
-GROUP = os.environ.get("XPRA_GROUP", "xpra")
 PEEK_TIMEOUT = envint("XPRA_PEEK_TIMEOUT", 1)
-PEEK_TIMEOUT_MS = envint("XPRA_PEEK_TIMEOUT_MS", PEEK_TIMEOUT*1000)
+PEEK_TIMEOUT_MS = envint("XPRA_PEEK_TIMEOUT_MS", PEEK_TIMEOUT * 1000)
 UNIXDOMAIN_PEEK_TIMEOUT_MS = envint("XPRA_UNIX_DOMAIN_PEEK_TIMEOUT_MS", 100)
+SOCKET_PEEK_TIMEOUT_MS = envint("XPRA_SOCKET_PEEK_TIMEOUT_MS", UNIXDOMAIN_PEEK_TIMEOUT_MS)
 PEEK_SIZE = envint("XPRA_PEEK_SIZE", 8192)
+WIN32_LOCAL_SOCKETS = envbool("XPRA_WIN32_LOCAL_SOCKETS", True)
+ABSTRACT_SOCKET_AUTH = os.environ.get("XPRA_ABSTRACT_SOCKET_AUTH", "peercred")
 
 SOCKET_DIR_MODE = num = int(os.environ.get("XPRA_SOCKET_DIR_MODE", "775"), 8)
-SOCKET_DIR_GROUP = os.environ.get("XPRA_SOCKET_DIR_GROUP", GROUP)
-
+GROUP_SOCKET_DIRS = ("/run/xpra", "/var/run/xpra")
 
 network_logger = None
+
+
 def get_network_logger():
     global network_logger
     if not network_logger:
@@ -47,37 +55,108 @@ def get_network_logger():
     return network_logger
 
 
-def create_unix_domain_socket(sockpath, socket_permissions=0o600):
+@dataclass
+class SocketListener:
+    socktype: str
+    socket: object            # ie: socket.socket instance
+    address: tuple | str        # ie: (127.0.0.1, 10000) or "/run/xpra/socket"
+    options: dict[str, Any]
+    cleanup: Callable
+    close: Callable
+
+    def __str__(self):
+        return f"{self.socktype}:{self.address}"
+
+
+def close_sockets(sockets: Sequence[SocketListener]) -> None:
+    log = get_network_logger()
+    log("close_sockets() sockets=%s", sockets)
+    # stop listening for IO events (ie: GLib io_add_watch):
+    for sl in sockets:
+        try:
+            sl.close()
+        except OSError:
+            log("close error on %s", sl, exc_info=True)
+
+    # actually close the underlying socket:
+    for sl in sockets:
+        log("cleanup_sockets() calling %s for %s %s", sl.cleanup, sl.socktype, sl.address)
+        try:
+            sl.cleanup()
+        except OSError:
+            log("cleanup error on %s", sl, exc_info=True)
+
+
+def validate_abstract_socketpath(sockpath: str) -> bool:
+    return all((str.isalnum(c) or c in ("-", "_")) for c in sockpath)
+
+
+def create_socket(sockpath: str, sperms: int) -> tuple[Any, Callable]:
+    if sockpath.startswith("@"):
+        return create_abstract_socket(sockpath)
+    return create_unix_domain_socket(sockpath, sperms)
+
+
+def create_abstract_socket(sockpath: str) -> tuple[socket.socket, Callable]:
+    log = get_network_logger()
+    log(f"create_abstract_socket({sockpath!r})")
+    if not POSIX:
+        raise RuntimeError(f"cannot use abstract sockets on {os.name}")
+    if sockpath[:1] != "@":
+        raise ValueError(f"missing '@' prefix in abstract socket path: {sockpath}")
+    validate = sockpath[1:]
+    if sockpath[1:].startswith(ABSTRACT_SOCKET_PREFIX):
+        validate = sockpath[1 + len(ABSTRACT_SOCKET_PREFIX):]
+    if not validate_abstract_socketpath(validate):
+        raise ValueError(f"illegal characters found in abstract socket path {validate!r} of {sockpath!r}")
+    asockpath = "\0" + sockpath[1:]
+    sock = socket.socket(socket.AF_UNIX)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    sock.bind(asockpath)
+
+    def cleanup_socket() -> None:
+        log.info("removing abstract socket '%s'", sockpath)
+        close_socket_listener(sock)
+
+    return sock, cleanup_socket
+
+
+def create_unix_domain_socket(sockpath: str, socket_permissions: int = 0o600) -> tuple[socket.socket, Callable]:
+    log = get_network_logger()
+    log(f"create_unix_domain_socket({sockpath!r}, {socket_permissions:o})")
     assert POSIX
-    #convert this to a umask!
-    umask = (0o777-socket_permissions) & 0o777
-    listener = socket.socket(socket.AF_UNIX)
-    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    #bind the socket, using umask to set the correct permissions
-    with umask_context(umask):
-        listener.bind(sockpath)
+    sock = socket.socket(socket.AF_UNIX)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    # bind the socket, using umask to set the correct permissions
+    # convert this to a `umask`!
+    umask = (0o777 - socket_permissions) & 0o777
+    try:
+        with umask_context(umask):
+            sock.bind(sockpath)
+    except OSError:
+        sock.close()
+        raise
     try:
         inode = os.stat(sockpath).st_ino
     except OSError:
         inode = -1
-    #set to the "xpra" group if we are a member of it, or if running as root:
-    uid = getuid()
-    username = get_username_for_uid(uid)
-    groups = get_groups(username)
-    if uid==0 or GROUP in groups:
-        group_id = get_group_id(GROUP)
-        if group_id>=0:
-            try:
-                os.lchown(sockpath, -1, group_id)
-            except Exception as e:
-                log = get_network_logger()
-                log.warn("Warning: failed to set '%s' group ownership", GROUP)
-                log.warn(" on socket '%s':", sockpath)
-                log.warn(" %s", e)
-            #don't know why this doesn't work:
-            #os.fchown(listener.fileno(), -1, group_id)
-    def cleanup_socket():
-        log = get_network_logger()
+    # set to the "xpra" group if this process is a member of it, or if running as root:
+    # (the user database may list groups which this process does not have,
+    # ie: before logging in again, or in a container started with `--user=uid:gid`)
+    xpra_group = get_xpra_group()
+    group_id = get_group_id(xpra_group)
+    if group_id >= 0 and (getuid() == 0 or group_id == os.getegid() or group_id in os.getgroups()):
+        try:
+            os.lchown(sockpath, -1, group_id)
+        except Exception as e:
+            log.warn("Warning: failed to set '%s' group ownership", xpra_group)
+            log.warn(" on socket '%s':", sockpath)
+            log.warn(" %s", e)
+        # don't know why this doesn't work:
+        # os.fchown(listener.fileno(), -1, group_id)
+
+    def cleanup_socket() -> None:
+        close_socket_listener(sock)
         try:
             cur_inode = os.stat(sockpath).st_ino
         except OSError:
@@ -85,166 +164,186 @@ def create_unix_domain_socket(sockpath, socket_permissions=0o600):
             return
         delpath = sockpath
         log("cleanup_socket '%s', original inode=%s, new inode=%s", sockpath, inode, cur_inode)
-        if cur_inode==inode:
+        if cur_inode == inode:
             log.info("removing unix domain socket '%s'", delpath)
             try:
                 os.unlink(delpath)
             except OSError:
                 pass
-    return listener, cleanup_socket
 
-def has_dual_stack() -> bool:
-    """
-        Return True if kernel allows creating a socket which is able to
-        listen for both IPv4 and IPv6 connections.
-        If *sock* is provided the check is made against it.
-    """
-    try:
-        assert socket.AF_INET6 and socket.IPPROTO_IPV6 and socket.IPV6_V6ONLY
-    except AttributeError:
-        return False
-    try:
-        import contextlib
-        sock = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
-        with contextlib.closing(sock):
-            sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, False)
-            return True
-    except socket.error:
-        return False
+    return sock, cleanup_socket
 
-def hosts(host_str):
-    if host_str=="*":
-        if has_dual_stack():
-            #IPv6 will also listen for IPv4:
+
+def close_socket_listener(sock) -> None:
+    try:
+        sock.close()
+    except OSError:
+        log = get_network_logger()
+        log(f"close_socket_listener({sock}) {sock.close}()", exc_info=True)
+
+
+def hosts(host_str: str) -> list[str]:
+    if host_str == "*":
+        if socket.has_dualstack_ipv6():
+            # IPv6 will also listen for IPv4:
             return ["::"]
-        #no dual stack, so we have to listen on both IPv4 and IPv6 explicitly:
+        if not socket.has_ipv6:
+            return ["0.0.0.0"]
+        # no dual stack, so we have to listen on both IPv4 and IPv6 explicitly:
         return ["0.0.0.0", "::"]
     return [host_str]
 
-def add_listen_socket(socktype, sock, info, new_connection_cb, new_udp_connection_cb=None, options=None):
+
+def add_listen_socket(listener: SocketListener, server, new_connection_cb: Callable[[SocketListener], bool]) -> None:
     log = get_network_logger()
-    log("add_listen_socket(%s, %s, %s, %s, %s, %s)",
-        socktype, sock, info, new_connection_cb, new_udp_connection_cb, options)
+    log("add_listen_socket%s", (listener, server, new_connection_cb))
+    socktype = listener.socktype
     try:
-        #ugly that we have different ways of starting sockets,
-        #TODO: abstract this into the socket class
-        if socktype=="named-pipe":
-            #named pipe listener uses a thread:
-            sock.new_connection_cb = new_connection_cb
-            sock.start()
+        # ugly that we have different ways of starting sockets,
+        # TODO: abstract this into the socket class
+        if socktype == "named-pipe":
+            # the named pipe listener runs its own thread and notifies us when a client
+            # connects; the accepted handle is left on `listener.socket.pending_handle`
+            # (like `socket.accept()` for regular sockets), so all this callback has to do
+            # is inject the `SocketListener` wrapper that is in scope here:
+            def np_new_connection() -> bool:
+                return new_connection_cb(listener)
+            listener.socket.new_connection_cb = np_new_connection
+            listener.socket.start()
             return None
-        sources = []
-        if socktype=="udp":
-            assert new_udp_connection_cb, "UDP sockets cannot be handled here"
-            new_udp_connection_cb(sock)
-        else:
-            from gi.repository import GLib
-            sock.listen(5)
-            def io_in_cb(sock, flags):
-                log("io_in_cb(%s, %s)", sock, flags)
-                return new_connection_cb(socktype, sock)
-            source = GLib.io_add_watch(sock, GLib.PRIORITY_DEFAULT, GLib.IO_IN, io_in_cb)
-            sources.append(source)
+        if socktype == "quic":
+            from xpra.net.quic.listener import listen_quic
+            assert server, "cannot use quic sockets without a server"
+            listener.close = listen_quic(listener.socket, server, listener.options)
+            return None
+        listener.socket.listen(5)
+
+        def io_in_cb(iosock, flags) -> bool:
+            log("io_in_cb(%s, %s)", iosock, flags)
+            return new_connection_cb(listener)
+
+        GLib = gi_import("GLib")
+        source = GLib.io_add_watch(listener.socket, GLib.PRIORITY_DEFAULT, GLib.IO_IN, io_in_cb)
+        sources = [source]
         upnp_cleanup = []
-        if socktype in ("udp", "tcp", "ws", "wss", "ssh", "ssl"):
-            upnp = (options or {}).get("upnp", "no")
+        if socktype in ("tcp", "ws", "wss", "ssh", "ssl"):
+            upnp = (listener.options or {}).get("upnp", "no")
             if upnp.lower() in TRUE_OPTIONS:
                 from xpra.net.upnp import upnp_add
-                upnp_cleanup.append(upnp_add(socktype, info, options))
-        def cleanup():
+                upnp_cleanup.append(upnp_add(socktype, listener.address, listener.options))
+
+        def close() -> None:
             for source in tuple(sources):
                 GLib.source_remove(source)
                 sources.remove(source)
             for c in upnp_cleanup:
                 if c:
-                    start_thread(c, "pnp-cleanup-%s" % c, daemon=True)
-        return cleanup
+                    start_thread(c, f"pnp-cleanup-{c}", daemon=True)
+
+        listener.close = close
     except Exception as e:
-        log("add_listen_socket(%s, %s)", socktype, sock, exc_info=True)
-        log.error("Error: failed to listen on %s socket %s:", socktype, info or sock)
-        log.error(" %s", e)
-        return None
+        log("add_listen_socket%s", (listener, server, new_connection_cb), exc_info=True)
+        log.error("Error: failed to listen on %s socket %s:", socktype, pretty_socket(listener.address))
+        log.estr(e)
 
 
-def accept_connection(socktype, listener, timeout=None, socket_options=None):
+def accept_connection(listener: SocketListener, timeout: float | int | None = None) -> SocketConnection | None:
     log = get_network_logger()
     try:
-        sock, address = listener.accept()
-    except socket.error as e:
+        sock, address = listener.socket.accept()
+    except OSError as e:
         log("rejecting new connection on %s", listener, exc_info=True)
         log.error("Error: cannot accept new connection:")
-        log.error(" %s", e)
+        log.estr(e)
         return None
-    #log("peercred(%s)=%s", sock, get_peercred(sock))
+    # log("peercred(%s)=%s", sock, get_peercred(sock))
     try:
         peername = sock.getpeername()
     except OSError:
         peername = address
     sock.settimeout(timeout)
     sockname = sock.getsockname()
-    from xpra.net.bytestreams import SocketConnection
-    conn = SocketConnection(sock, sockname, address, peername, socktype, None, socket_options)
-    log("accept_connection(%s, %s, %s)=%s", listener, socktype, timeout, conn)
+    # each connection needs its own copy, ie: websocket connections add their `http-headers`
+    options = dict(listener.options or {})
+    conn = SocketConnection(sock, sockname, address, peername, listener.socktype, None, options)
+    log("accept_connection%s=%s", (listener, timeout), conn)
     return conn
 
-def peek_connection(conn, timeout=PEEK_TIMEOUT_MS, size=PEEK_SIZE):
+
+def wait_for_input(conn: SocketConnection, timeout: float) -> bool:
+    """
+    Wait for the peer to send something, or to close the connection.
+    This does not read anything, or change the timeout of the socket.
+    """
+    with DefaultSelector() as selector:
+        selector.register(conn.get_raw_socket(), EVENT_READ)
+        return bool(selector.select(timeout))
+
+
+def peek_connection(conn, timeout: int = PEEK_TIMEOUT_MS, size: int = PEEK_SIZE) -> bytes:
     log = get_network_logger()
-    log("peek_connection(%s, %i)", conn, timeout)
+    log("peek_connection(%s, %i, %i)", conn, timeout, size)
     peek_data = b""
-    start = monotonic_time()
+    start = monotonic()
     elapsed = 0
-    set_socket_timeout(conn, PEEK_TIMEOUT_MS*1000)
-    while elapsed<=timeout:
+    set_socket_timeout(conn, timeout / 1000)
+    while elapsed <= timeout:
         try:
-            peek_data = conn.peek(size)
-            if peek_data:
+            if peek_data := conn.peek(size):
                 break
         except OSError:
             log("peek_connection(%s, %i) failed", conn, timeout, exc_info=True)
         except ValueError:
             log("peek_connection(%s, %i) failed", conn, timeout, exc_info=True)
             break
-        sleep(timeout/4000.0)
-        elapsed = int(1000*(monotonic_time()-start))
+        sleep(timeout / 4000.0)
+        elapsed = int(1000 * (monotonic() - start))
         log("peek: elapsed=%s, timeout=%s", elapsed, timeout)
     log("socket %s peek: got %i bytes", conn, len(peek_data))
     return peek_data
 
 
 POSIX_TCP_INFO = (
-        ("state",           c_uint8),
-        )
-def get_sockopt_tcp_info(sock, TCP_INFO, attributes=POSIX_TCP_INFO):
+    ("state", c_uint8),
+)
+
+
+def get_sockopt_tcp_info(sock, sockopt_tcpinfo: int, attributes=POSIX_TCP_INFO) -> dict[str, Any]:
     def get_tcpinfo_class(fields):
         class TCPInfo(Structure):
+            __slots__ = ()
             _fields_ = tuple(fields)
+
             def __repr__(self):
-                return "TCPInfo(%s)" % self.getdict()
-            def getdict(self):
-                return {k[0] : getattr(self, k[0]) for k in self._fields_}
+                return f"TCPInfo({self.getdict()})"
+
+            def getdict(self) -> dict[str, Any]:
+                return {k[0]: getattr(self, k[0]) for k in self._fields_}
+
         return TCPInfo
-    #calculate full structure size with all the fields defined:
+
+    # calculate full structure size with all the fields defined:
     tcpinfo_class = get_tcpinfo_class(attributes)
     tcpinfo_size = sizeof(tcpinfo_class)
-    data = sock.getsockopt(socket.SOL_TCP, TCP_INFO, tcpinfo_size)
+    data = sock.getsockopt(socket.SOL_TCP, sockopt_tcpinfo, tcpinfo_size)
     data_size = len(data)
-    #but only define fields in the ctypes.Structure
-    #if they are actually present in the returned data:
-    while tcpinfo_size>data_size:
-        #trim it down:
+    # but only define fields in the ctypes.Structure
+    # if they are actually present in the returned data:
+    while tcpinfo_size > data_size:
+        # trim it down:
         attributes = attributes[:-1]
         tcpinfo_class = get_tcpinfo_class(attributes)
         tcpinfo_size = sizeof(tcpinfo_class)
     log = get_network_logger()
-    if tcpinfo_size==0:
+    if tcpinfo_size == 0:
         log("getsockopt(SOL_TCP, TCP_INFO, %i) no data", tcpinfo_size)
         return {}
-    #log("total size=%i for fields: %s", size, csv(fdef[0] for fdef in fields))
+    # log("total size=%i for fields: %s", size, csv(fdef[0] for fdef in fields))
     try:
         tcpinfo = tcpinfo_class.from_buffer_copy(data[:tcpinfo_size])
     except ValueError as e:
         log("getsockopt(SOL_TCP, TCP_INFO, %i)", tcpinfo_size, exc_info=True)
-        log("TCPInfo fields=%s", csv(tcpinfo_class._fields_))
+        log("TCPInfo fields=%s", csv(attributes))
         log.warn("Warning: failed to get TCP_INFO for %s", sock)
         log.warn(" %s", e)
         return {}
@@ -253,742 +352,750 @@ def get_sockopt_tcp_info(sock, TCP_INFO, attributes=POSIX_TCP_INFO):
     return d
 
 
+def looks_like_xpra_packet(data: bytes) -> bool:
+    if len(data) < 8:
+        return False
+    if data[0] != ord("P"):
+        return False
+    from xpra.net.protocol.header import (
+        unpack_header, HEADER_SIZE, FLAGS_CIPHER, validate_packet_header,
+    )
+    header = bytes(data).ljust(HEADER_SIZE, b"\0")
+    _, protocol_flags, compression_level, packet_index, data_size = unpack_header(header)
+    # this normally used on the first packet, so the packet index should be 0,
+    # and I don't think we can make packets smaller than 8 bytes,
+    # even with rencode
+    if packet_index != 0:
+        return False
+    if data_size < 8 or data_size >= 256 * 1024 * 1024:
+        return False
+    if protocol_flags == FLAGS_CIPHER:
+        # encrypted, the real header is not visible:
+        return compression_level == 0
+    if validate_packet_header(protocol_flags, compression_level, packet_index,
+                              modern=True):
+        return False
+    # we passed all the checks
+    return True
 
-def guess_packet_type(data):
-    if not data:
-        return None
-    if data[0]==ord("P"):
-        from xpra.net.header import (
-            unpack_header, HEADER_SIZE,
-            FLAGS_RENCODE, FLAGS_YAML,
-            LZ4_FLAG, LZO_FLAG, BROTLI_FLAG,
-            )
-        header = data.ljust(HEADER_SIZE, b"\0")
-        _, protocol_flags, compression_level, packet_index, data_size = unpack_header(header)
-        #this normally used on the first packet, so the packet index should be 0
-        #and I don't think we can make packets smaller than 8 bytes,
-        #even with packet name aliases and rencode
-        #(and aliases should not be defined for the initial packet anyway)
-        if packet_index==0 and 8<data_size<256*1024*1024:
-            rencode = bool(protocol_flags & FLAGS_RENCODE)
-            yaml = bool(protocol_flags & FLAGS_YAML)
-            lz4 = bool(protocol_flags & LZ4_FLAG)
-            lzo = bool(protocol_flags & LZO_FLAG)
-            brotli = bool(protocol_flags & BROTLI_FLAG)
-            #rencode and yaml are mutually exclusive,
-            #so are the compressors
-            compressors = sum((lz4, lzo, brotli))
-            if not (rencode and yaml) and not compressors>1:
-                #if compression is enabled, the compression level must be set:
-                if not compressors or compression_level>0:
-                    pass #return "xpra"
-    if data[:4]==b"SSH-":
+
+def guess_packet_type(buf: SizedBuffer) -> str:
+    if not buf:
+        return ""
+    data = memoryview_to_bytes(buf[:32])
+    if looks_like_xpra_packet(data):
+        return "xpra"
+    if data[:4] == b"SSH-":
         return "ssh"
-    if data[0]==0x16:
+    if data[0] == 0x16:
         return "ssl"
-    if data[:4]==b"RFB ":
+    if data[:4] == b"RFB ":
         return "vnc"
-    line1 = data.splitlines()[0]
-    if line1.find(b"HTTP/")>0 or line1.split(b" ")[0] in (b"GET", b"POST"):
+    if len(data) >= 7 and data[:2] == b"\x03\x00":
+        size = data[2] * 256 + data[3]
+        if len(data) >= size:
+            return "rdp"
+    line1 = bytes(data).splitlines()[0]
+    if line1.find(b"HTTP/") > 0 or line1.split(b" ")[0] in (b"GET", b"POST"):
         return "http"
     if line1.lower().startswith(b"<!doctype html") or line1.lower().startswith(b"<html"):
         return "http"
-    return None
+    return ""
 
 
-def create_sockets(opts, error_cb):
-    bind_tcp = parse_bind_ip(opts.bind_tcp)
-    bind_udp = parse_bind_ip(opts.bind_udp)
-    bind_ssl = parse_bind_ip(opts.bind_ssl, 443)
-    bind_ssh = parse_bind_ip(opts.bind_ssh, 22)
-    bind_ws  = parse_bind_ip(opts.bind_ws, 80)
-    bind_wss = parse_bind_ip(opts.bind_wss, 443)
-    bind_rfb = parse_bind_ip(opts.bind_rfb, 5900)
-    bind_vsock = parse_bind_vsock(opts.bind_vsock)
+def check_ssh_upgrades(warn=True) -> bool:
+    try:
+        with SilenceWarningsContext(DeprecationWarning):
+            if find_spec("paramiko"):
+                return True
+            err = "paramiko module not found"
+    except Exception as e:
+        err = str(e)
+    from xpra.log import Logger
+    log = Logger("ssh")
+    log("check_ssh_upgrades: %r", err)
+    if warn:
+        log.warn("Error: cannot enable SSH socket upgrades")
+        log.warn(" %r", err)
+    return False
 
-    sockets = {}
 
+BIND_OPTION_TYPES: Final[Sequence[str]] = ("tcp", "ssl", "ws", "wss", "ssh", "quic", "rfb", "rdp", "vsock")
+
+
+def parse_bind_options(opts) -> dict[str, Any]:
+    """
+    extract bind options into a dictionary,
+    ie: `bind_tcp=0.0.0.0:10000` -> {"tcp": ("0.0.0.0", 10000)}
+    """
     min_port = int(opts.min_port)
-    def add_tcp_socket(socktype, host_str, iport, options):
-        if iport!=0 and iport<min_port:
-            error_cb("invalid %s port number %i (minimum value is %i)" % (socktype, iport, min_port))
-        for host in hosts(host_str):
-            sock = setup_tcp_socket(host, iport, socktype)
-            host, iport = sock[2]
-            sockets[sock] = options
-    def add_udp_socket(socktype, host_str, iport, options):
-        if iport!=0 and iport<min_port:
-            error_cb("invalid %s port number %i (minimum value is %i)" % (socktype, iport, min_port))
-        for host in hosts(host_str):
-            sock = setup_udp_socket(host, iport, socktype)
-            host, iport = sock[2]
-            sockets[sock] = options
+    bind_options: dict[str, Any] = {}
+    for mode in BIND_OPTION_TYPES:
+        if value := getattr(opts, "bind_%s" % mode, ()):
+            if mode == "vsock":
+                value = parse_bind_vsock(value)
+            else:
+                default_port = DEFAULT_PORTS.get(mode, 0)
+                value = parse_bind_ip(value, default_port, min_port)
+            if value:
+                bind_options[mode] = value
+    return bind_options
+
+
+def create_sockets(bind_options: dict[str, Any], retry: int = 0, sd_listen=False) -> list[SocketListener]:
     # Initialize the TCP sockets before the display,
     # That way, errors won't make us kill the Xvfb
     # (which may not be ours to kill at that point)
-    ssh_upgrades = opts.ssh_upgrade
-    if ssh_upgrades:
-        try:
-            from xpra.net.ssh import nogssapi_context
-            with nogssapi_context():
-                import paramiko
-            assert paramiko
-        except ImportError as e:
-            from xpra.log import Logger
-            sshlog = Logger("ssh")
-            sshlog("import paramiko", exc_info=True)
-            sshlog.error("Error: cannot enable SSH socket upgrades:")
-            sshlog.error(" %s", e)
-            ssh_upgrades = False
     log = get_network_logger()
-    for socktype, defs in {
-        "tcp"   : bind_tcp,
-        "ssl"   : bind_ssl,
-        "ssh"   : bind_ssh,
-        "ws"    : bind_ws,
-        "wss"   : bind_wss,
-        "rfb"   : bind_rfb,
-        }.items():
+    # prepare tcp socket definitions, resolve hosts:
+    tcp_defs: list[tuple[str, str, int, dict, str]] = []
+    for socktype in ("tcp", "ssl", "ssh", "ws", "wss", "rfb", "rdp"):
+        defs = bind_options.get(socktype, {})
         log("setting up %s sockets: %s", socktype, csv(defs.items()))
         for (host, iport), options in defs.items():
-            add_tcp_socket(socktype, host, iport, options)
-    log("setting up UDP sockets: %s", csv(bind_udp.items()))
-    for (host, iport), options in bind_udp.items():
-        add_udp_socket("udp", host, iport, options)
+            for h in hosts(host):
+                tcp_defs.append((socktype, h, iport, options, ""))
+
+    sockets: list[SocketListener] = []
+
+    for attempt in range(retry + 1):
+        if not tcp_defs:
+            break
+        try_list = tuple(tcp_defs)
+        tcp_defs = []
+        for socktype, host, iport, options, _ in try_list:
+            try:
+                sockets.append(setup_tcp_socket(host, iport, socktype, options))
+            except Exception as e:
+                log("setup_tcp_socket%s attempt=%s", (host, iport, options), attempt)
+                tcp_defs.append((socktype, host, iport, options, str(e)))
+        if tcp_defs:
+            sleep(1)
+
+    if tcp_defs:
+        # failed to create some sockets:
+        for socktype, host, iport, options, exception in tcp_defs:
+            log.error("Error creating %s socket", socktype)
+            log.error(" on %s:%s", host, iport)
+            log.error(" %s", exception)
+            raise InitException(f"failed to create {socktype} socket: {exception}")
+
+    bind_vsock = bind_options.get("vsock", {})
     log("setting up vsock sockets: %s", csv(bind_vsock.items()))
     for (cid, iport), options in bind_vsock.items():
-        sock = setup_vsock_socket(cid, iport)
-        sockets[sock] = options
+        sockets.append(setup_vsock_socket(cid, iport, options))
+
+    bind_quic = bind_options.get("quic", {})
+    log("setting up quic sockets: %s", csv(bind_quic.items()))
+    for (host, iport), options in bind_quic.items():
+        sockets.append(setup_quic_socket(host, iport, options))
 
     # systemd socket activation:
-    if POSIX and not OSX:
+    if sd_listen:
         try:
-            from xpra.platform.xposix.sd_listen import get_sd_listen_sockets
+            from xpra.platform.posix.sd_listen import get_sd_listen_sockets
         except ImportError as e:
             log("no systemd socket activation: %s", e)
         else:
             sd_sockets = get_sd_listen_sockets()
             log("systemd sockets: %s", sd_sockets)
             for stype, sock, addr in sd_sockets:
-                sock = setup_sd_listen_socket(stype, sock, addr)
-                sockets[sock] = {}
+                sockets.append(setup_sd_listen_socket(stype, sock, addr))
                 log("%s : %s", (stype, [addr]), sock)
     return sockets
 
-def create_tcp_socket(host, iport):
+
+def create_tcp_socket(host: str, iport: int) -> socket.socket:
     log = get_network_logger()
-    if host.find(":")<0:
-        listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        sockaddr = (host, iport)
+    sockaddr: tuple[str, int] | tuple[str, int, int, int] = (host, iport)
+    if host.find(":") < 0:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     else:
         if host.startswith("[") and host.endswith("]"):
             host = host[1:-1]
-        assert socket.has_ipv6, "specified an IPv6 address but this is not supported"
+        if not socket.has_ipv6:
+            raise RuntimeError("specified an IPv6 address but this is not supported on this system")
         res = socket.getaddrinfo(host, iport, socket.AF_INET6, socket.SOCK_STREAM, 0, socket.SOL_TCP)
         log("socket.getaddrinfo(%s, %s, AF_INET6, SOCK_STREAM, 0, SOL_TCP)=%s", host, iport, res)
-        listener = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+        sock = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
         sockaddr = res[0][-1]
-    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    log("%s.bind(%s)", listener, sockaddr)
-    listener.bind(sockaddr)
-    return listener
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    log("%s.bind(%s)", sock, sockaddr)
+    sock.bind(sockaddr)
+    return sock
 
-def setup_tcp_socket(host, iport, socktype="tcp"):
+
+def setup_tcp_socket(host: str, iport: int, socktype: str, options: dict[str, Any]) -> SocketListener:
     log = get_network_logger()
     try:
         tcp_socket = create_tcp_socket(host, iport)
     except Exception as e:
-        log("create_tcp_socket%s", (host, iport), exc_info=True)
-        raise InitExit(EXIT_SOCKET_CREATION_ERROR,
-                       "failed to setup %s socket on %s:%s %s" % (socktype, host, iport, e)) from None
-    def cleanup_tcp_socket():
-        log.info("closing %s socket '%s:%s'", socktype.lower(), host, iport)
+        log("create_tcp_socket%s", pretty_socket((host, iport)), exc_info=True)
+        raise InitExit(ExitCode.SOCKET_CREATION_ERROR,
+                       f"failed to setup {socktype} socket on {host}:{iport} {e}") from None
+
+    def cleanup_tcp_socket() -> None:
+        log.info("closing %s socket %s", socktype.lower(), pretty_socket((host, iport)))
         try:
             tcp_socket.close()
         except OSError:
             pass
-    if iport==0:
+
+    if iport == 0:
         iport = tcp_socket.getsockname()[1]
-        log.info("allocated %s port %i on %s", socktype, iport, host)
-    log("%s: %s:%s : %s", socktype, host, iport, socket)
-    log.info("created %s socket '%s:%s'", socktype, host, iport)
-    return socktype, tcp_socket, (host, iport), cleanup_tcp_socket
+        log.info(f"allocated {socktype} port {iport} on {host}")
+    log(f"{socktype}: {host}:{iport} : {socket}")
+    log.info(f"created {socktype} socket '{host}:{iport}'")
+    return SocketListener(socktype, tcp_socket, (host, iport), options, cleanup_tcp_socket, noop)
 
-def create_udp_socket(host, iport):
-    if host.find(":")<0:
-        listener = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        sockaddr = (host, iport)
+
+def create_udp_socket(host: str, iport: int, family: socket.AddressFamily=socket.AF_INET) -> socket.socket:
+    if family == socket.AF_INET6:
+        if not socket.has_ipv6:
+            raise RuntimeError("specified an IPv6 address but this is not supported on this system")
+        if host.startswith("[") and host.endswith("]"):
+            host = host[1:-1]
+    if res := socket.getaddrinfo(host, iport, family=family, type=socket.SOCK_DGRAM):
+        sockaddr = res[0][4]
     else:
-        assert socket.has_ipv6, "specified an IPv6 address but this is not supported"
-        res = socket.getaddrinfo(host, iport, socket.AF_INET6, socket.SOCK_DGRAM)
-        listener = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
-        sockaddr = res[0][-1]
-    listener.bind(sockaddr)
-    return listener
+        sockaddr = (host, iport)
+    sock = socket.socket(family, socket.SOCK_DGRAM)
+    # larger buffers reduce packet drops during Python GIL pauses
+    UDP_BUFFER_SIZE = int(os.environ.get("XPRA_UDP_BUFFER_SIZE", 4 * 1024 * 1024))
+    for opt in (socket.SO_RCVBUF, socket.SO_SNDBUF):
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, opt, UDP_BUFFER_SIZE)
+        except OSError:
+            pass
+    try:
+        sock.bind(sockaddr)
+    except Exception:
+        sock.close()
+        raise
+    return sock
 
-def setup_udp_socket(host, iport, socktype="udp"):
+
+def setup_quic_socket(host: str, port: int, options: dict[str, Any]) -> SocketListener:
+    try:
+        from xpra.net.quic import common
+        import aioquic
+        if not (common and aioquic):
+            raise ImportError("aioquic or xpra.net.quic.common is unavailable")
+    except ImportError as e:
+        raise InitExit(ExitCode.SOCKET_CREATION_ERROR,
+                       f"cannot use quic sockets: {e}") from None
+    return setup_udp_socket(host, port, "quic", options)
+
+
+def setup_udp_socket(host: str, iport: int, socktype: str, options: dict[str, Any]) -> SocketListener:
     log = get_network_logger()
     try:
-        udp_socket = create_udp_socket(host, iport)
+        udp_socket = create_udp_socket(host, iport, family=socket.AF_INET6 if host.find(":") >= 0 else socket.AF_INET)
     except Exception as e:
-        log("create_udp_socket%s", (host, iport), exc_info=True)
-        raise InitExit(EXIT_SOCKET_CREATION_ERROR,
-                       "failed to setup %s socket on %s:%s %s" % (socktype, host, iport, e)) from None
-    def cleanup_udp_socket():
-        log.info("closing %s socket %s:%s", socktype, host, iport)
+        log("create_udp_socket%s", pretty_socket((host, iport)), exc_info=True)
+        raise InitExit(ExitCode.SOCKET_CREATION_ERROR,
+                       f"failed to setup {socktype} socket on {host}:{iport} {e}") from None
+
+    def cleanup_udp_socket() -> None:
+        log.info("closing %s socket %s", socktype, pretty_socket((host, iport)))
         try:
             udp_socket.close()
         except OSError:
             pass
-    if iport==0:
+
+    if iport == 0:
         iport = udp_socket.getsockname()[1]
-        log.info("allocated UDP port %i for %s", iport, host)
-    log("%s: %s:%s : %s", socktype, host, iport, socket)
-    log.info("created UDP socket %s:%s", host, iport)
-    return socktype, udp_socket, (host, iport), cleanup_udp_socket
+        log.info(f"allocated {socktype} port {iport} on {host}")
+    log(f"{socktype}: {host}:{iport} : {socket}")
+    log.info(f"created {socktype} socket '{host}:{iport}'")
+    return SocketListener(socktype, udp_socket, (host, iport), options, cleanup_udp_socket, noop)
 
 
-def parse_bind_ip(bind_ip, default_port=DEFAULT_PORT):
-    ip_sockets = {}
+def parse_bind_ip(bind_ip: list[str], default_port=DEFAULT_PORT, min_port=0) -> dict[tuple[str, int], dict[str, Any]]:
+    ip_sockets: dict[tuple[str, int], dict] = {}
     if bind_ip:
         for spec in bind_ip:
-            parts = spec.split(",", 1)
+            if not spec:
+                # ie: `--bind-tcp=`
+                continue
+            # ie: "127.0.0.1:10000,someoption=somevalue"
+            # split only on the first comma that is not inside parentheses:
+            parts = split_dict_str(spec, ",")
+            # ie: "127.0.0.1:10000"
             ip_port = parts[0]
-            if ":" not in spec:
+            if ":" not in ip_port:
                 raise InitException("port must be specified as [HOST]:PORT")
             host, port = ip_port.rsplit(":", 1)
             if host == "":
                 host = "127.0.0.1"
             if not port:
                 iport = default_port
-            elif port=="0":
-                iport = 0
+                # the default port is subject to the same `min-port` restriction,
+                # ie: `--bind-ws=0.0.0.0:` would use port 80
+                # (`0` lets the OS allocate an unprivileged port)
+                if iport and iport < min_port:
+                    raise InitException(f"the default port {iport} for {spec!r} is below the minimum port {min_port}")
             else:
                 try:
                     iport = int(port)
-                    assert 0<iport<2**16
+                    if iport < min_port or iport >= 2 ** 16:
+                        raise ValueError(f"invalid port {iport}")
                 except (TypeError, ValueError):
-                    raise InitException("invalid port number: %s" % port) from None
+                    raise InitException(f"invalid port number: {port}") from None
             options = {}
-            if len(parts)==2:
-                options = parse_simple_dict(parts[1])
+            if len(parts) > 1:
+                options = parse_simple_dict(",".join(parts[1:]))
             ip_sockets[(host, iport)] = options
     return ip_sockets
 
-def setup_vsock_socket(cid, iport):
+
+def setup_vsock_socket(cid: int, iport: int, options: dict[str, Any]) -> SocketListener:
     log = get_network_logger()
     try:
-        from xpra.net.vsock import bind_vsocket     #@UnresolvedImport
+        from xpra.net.vsock.vsock import bind_vsocket
         vsock_socket = bind_vsocket(cid=cid, port=iport)
     except Exception as e:
-        raise InitExit(EXIT_SOCKET_CREATION_ERROR,
-                       "failed to setup vsock socket on %s:%s %s" % (cid, iport, e)) from None
-    def cleanup_vsock_socket():
+        raise InitExit(ExitCode.SOCKET_CREATION_ERROR,
+                       f"failed to setup vsock socket on {cid}:{iport} {e}") from None
+
+    def cleanup_vsock_socket() -> None:
         log.info("closing vsock socket %s:%s", cid, iport)
         try:
             vsock_socket.close()
         except OSError:
             pass
-    return "vsock", vsock_socket, (cid, iport), cleanup_vsock_socket
 
-def parse_bind_vsock(bind_vsock):
-    vsock_sockets = {}
+    return SocketListener("vsock", vsock_socket, (cid, iport), options, cleanup_vsock_socket, noop)
+
+
+def parse_bind_vsock(bind_vsock: list[str]) -> dict[tuple[int, int], dict]:
+    vsock_sockets: dict[tuple[int, int], dict] = {}
     if bind_vsock:
-        from xpra.scripts.main import parse_vsock
+        from xpra.scripts.parsing import parse_vsock_cid  # pylint: disable=import-outside-toplevel
         for spec in bind_vsock:
-            parts = spec.split(",", 1)
-            cid, iport = parse_vsock(parts[0])
+            if not spec:
+                continue
+            parts = split_dict_str(spec, ",")
+            cid_port = parts[0].split(":")
+            if len(cid_port) != 2:
+                raise ValueError(f"invalid format for vsock: {parts[0]!r}, use 'CID:PORT' format")
+            cid = parse_vsock_cid(cid_port[0])
+            try:
+                iport = int(cid_port[1])
+            except ValueError:
+                raise ValueError(f"vsock port must be an integer, {cid_port[1]!r} is not")
             options = {}
-            if len(parts)==2:
-                options = parse_simple_dict(parts[1])
+            if len(parts) > 1:
+                options = parse_simple_dict(",".join(parts[1:]))
             vsock_sockets[(cid, iport)] = options
     return vsock_sockets
 
-def setup_sd_listen_socket(stype, sock, addr):
+
+def setup_sd_listen_socket(stype: str, sock, addr) -> SocketListener:
     log = get_network_logger()
-    def cleanup_sd_listen_socket():
-        log.info("closing sd listen socket %s", pretty_socket(addr))
+
+    def cleanup_sd_listen_socket() -> None:
+        log.info(f"closing sd listen socket {pretty_socket(addr)}")
         try:
             sock.close()
         except OSError:
             pass
-    return stype, sock, addr, cleanup_sd_listen_socket
+
+    return SocketListener(stype, sock, addr, {}, cleanup_sd_listen_socket, noop)
 
 
-def normalize_local_display_name(local_display_name):
+def normalize_local_display_name(local_display_name: str) -> str:
+    if local_display_name.startswith("wayland-") or os.path.isabs(local_display_name):
+        return local_display_name
+    if local_display_name.startswith(("runner", "encoder-")):
+        return local_display_name
     pos = local_display_name.find(":")
-    if pos<0:
+    if pos < 0:
         after_sc = local_display_name
         local_display_name = ":" + local_display_name
     else:
-        after_sc = local_display_name[pos+1:]
+        after_sc = local_display_name[pos + 1:]
     if WIN32 or OSX:
         if after_sc.isalnum():
             return local_display_name
-        raise Exception("non alphanumeric character in display name '%s'" % local_display_name)
-    #we used to strip the screen from the display string, ie: ":0.0" -> ":0"
-    #but now we allow it.. (untested!)
+        raise ValueError(f"non alphanumeric character in display name {local_display_name!r}")
+    # we used to strip the screen from the display string, ie: ":0.0" -> ":0"
+    # but now we allow it.. (untested!)
     for char in after_sc:
-        assert char in "0123456789.", "invalid character in display name '%s': %s" % (local_display_name, char)
+        if char not in "0123456789.":
+            raise ValueError(f"invalid character in display name {local_display_name!r}: {char!r}")
     return local_display_name
 
 
-def setup_local_sockets(bind, socket_dir, socket_dirs, display_name, clobber,
-                        mmap_group="auto", socket_permissions="600", username="", uid=0, gid=0):
+def can_use_socket_path(path: str, uid: int, gid: int) -> bool:
+    sockdir = os.path.dirname(path)
+    if os.path.exists(sockdir):
+        return is_writable(sockdir, uid, gid)
+    if sockdir == path:
+        return False
+    # recurse until we find a directory:
+    return can_use_socket_path(sockdir, uid, gid)
+
+
+def get_bind_sockpaths(bind: Sequence[str], session_dir: str, display_name, dotxpra,
+                       uid: int, gid: int, *, prepare_socket_path: Callable[[str], None] = noop) -> dict[str, dict[str, Any]]:
+    from xpra.platform.dotxpra import norm_makefilename, strip_display_prefix
     log = get_network_logger()
-    log("setup_local_sockets%s", (bind, socket_dir, socket_dirs, display_name, clobber,
-                                  mmap_group, socket_permissions, username, uid, gid))
-    if not bind:
-        return {}
-    if not socket_dir and (not socket_dirs or (len(socket_dirs)==1 and not socket_dirs[0])):
+    sockpaths = {}
+    prepared = set()
+    log(f"get_bind_sockpaths: bind={bind}, dotxpra={dotxpra}")
+    for b in bind:
+        if b in ("none", ""):
+            continue
+        parts = b.split(",", 1)
+        sockpath = parts[0]
+        options = {}
+        if len(parts) == 2:
+            options = parse_simple_dict(parts[1])
+        if sockpath in ("auto", "noabstract"):
+            assert display_name is not None
+            # norm_socket_paths is typically used for sockets in $HOME/.xpra/
+            for path in dotxpra.norm_socket_paths(display_name):
+                if can_use_socket_path(path, uid, gid):
+                    sockpaths[path] = dict(options)
+                else:
+                    log.info(f"insufficient permissions to use socket path {path!r}")
+            # ie: /run/user/$UID/xpra/$DISPLAYNO/socket
+            if session_dir and not WIN32:
+                path = os.path.join(session_dir, "socket")
+                sockpaths[path] = dict(options)
+            # automatic abstract sockets:
+            if sockpath != "noabstract" and AUTO_ABSTRACT_SOCKET:
+                sane_display_name = strip_display_prefix(display_name).replace(":", "-").replace(".", "_")
+                path = "@" + ABSTRACT_SOCKET_PREFIX + sane_display_name
+                abs_options = dict(options)
+                if "auth" not in options:
+                    abs_options["auth"] = ABSTRACT_SOCKET_AUTH
+                sockpaths[path] = abs_options
+            log(f"sockpaths({display_name})={sockpaths} (uid={uid}, gid={gid})")
+        elif sockpath.startswith("@"):
+            # explicit abstract socket
+            if WIN32:
+                raise ValueError("abstract sockets are not supported on MS Windows")
+            sockpath = dotxpra.osexpand(sockpath)
+            if not validate_abstract_socketpath(sockpath[1:]):
+                raise ValueError(f"invalid characters in abstract socket name {sockpath!r}")
+            if "auth" not in options:
+                options["auth"] = ABSTRACT_SOCKET_AUTH
+            sockpaths[sockpath] = options
+        else:
+            # explicit paths:
+            sockpath = dotxpra.osexpand(sockpath)
+            if sockpath.endswith("/") or (os.path.exists(sockpath) and os.path.isdir(sockpath)):
+                assert display_name is not None
+                directory = os.path.abspath(sockpath)
+                sockpath = os.path.join(directory, norm_makefilename(display_name))
+                # Check the resolved socket path before creating a directory for it.
+                if not os.path.exists(directory):
+                    prepare_socket_path(sockpath)
+                    prepared.add(sockpath)
+                    if not os.path.exists(directory):
+                        os.makedirs(directory)
+            elif not os.path.isabs(sockpath):
+                sockpath = dotxpra.socket_path(sockpath)
+            sockpaths[sockpath] = options
+        if not sockpaths:
+            raise ValueError(f"no socket paths to try for {b}")
+    sockpaths = noduplicatepaths(dotxpra, sockpaths)
+    for sockpath in sockpaths:
+        if sockpath not in prepared:
+            prepare_socket_path(sockpath)
+    return sockpaths
+
+
+def noduplicatepaths(dotxpra, sockpaths: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    # expand and remove duplicate paths:
+    log = get_network_logger()
+    tmp = {}
+    for tsp, options in sockpaths.items():
+        sockpath = dotxpra.osexpand(tsp)
+        if sockpath in tmp:
+            log.warn(f"Warning: skipping duplicate bind path {sockpath!r}")
+            continue
+        tmp[sockpath] = options
+    sockpaths = tmp
+    log(f"{sockpaths=}")
+    return sockpaths
+
+
+def checkstate(sockpath: str, state: SocketState | str) -> None:
+    if state not in (SocketState.DEAD, SocketState.UNKNOWN):
+        if state == SocketState.INACCESSIBLE:
+            raise InitException(f"An xpra server is already running at {sockpath!r}\n")
+        raise InitExit(ExitCode.SERVER_ALREADY_EXISTS,
+                       f"You already have an xpra server running at {sockpath!r}\n"
+                       "  (did you want 'xpra upgrade'?)")
+
+
+def setup_local_sockets(bind, socket_dirs, session_dir: str,
+                        display_name: str, clobber: bool,
+                        mmap_group: str = "auto", socket_permissions: str = "600", username: str = "",
+                        uid: int = 0, gid: int = 0, *, prepare_socket_path: Callable[[str], None] = noop) -> list[SocketListener]:
+    log = get_network_logger()
+    log("setup_local_sockets%s",
+        (bind, socket_dirs, session_dir, display_name, clobber, mmap_group,
+         socket_permissions, username, uid, gid)
+        )
+    if WIN32 and not WIN32_LOCAL_SOCKETS and csv(bind) in ("auto", "noabstract"):
+        return []
+    if not bind or csv(bind) == "none":
+        return []
+    if not socket_dirs or (len(socket_dirs) == 1 and not socket_dirs[0]):
         if WIN32:
             socket_dirs = [""]
-        else:
-            raise InitExit(EXIT_SOCKET_CREATION_ERROR,
+        elif not session_dir:
+            raise InitExit(ExitCode.SOCKET_CREATION_ERROR,
                            "at least one socket directory must be set to use unix domain sockets")
-    from xpra.platform.dotxpra import DotXpra, norm_makepath
-    dotxpra = DotXpra(socket_dir or socket_dirs[0], socket_dirs, username, uid, gid)
-    if display_name is not None and not WIN32:
+    from xpra.platform.dotxpra import DotXpra
+    socket_dirs = list(socket_dirs)
+    dotxpra = DotXpra(socket_dirs, username, uid, gid)
+    if display_name and not WIN32:
         display_name = normalize_local_display_name(display_name)
-    defs = {}
-    try:
-        sockpaths = {}
-        log("setup_local_sockets: bind=%s, dotxpra=%s", bind, dotxpra)
-        for b in bind:
-            if b in ("none", ""):
-                continue
-            parts = b.split(",")
-            sockpath = parts[0]
-            options = {}
-            if len(parts)==2:
-                options = parse_simple_dict(parts[1])
-            if sockpath=="auto":
-                assert display_name is not None
-                for sockpath in dotxpra.norm_socket_paths(display_name):
-                    sockpaths[sockpath] = options
-                log("sockpaths(%s)=%s (uid=%i, gid=%i)", display_name, sockpaths, uid, gid)
-            else:
-                sockpath = dotxpra.osexpand(sockpath)
-                if os.path.isabs(sockpath):
-                    pass
-                elif sockpath.endswith("/") or (os.path.exists(sockpath) and os.path.isdir(sockpath)):
-                    assert display_name is not None
-                    sockpath = os.path.abspath(sockpath)
-                    if not os.path.exists(sockpath):
-                        os.makedirs(sockpath)
-                    sockpath = norm_makepath(sockpath, display_name)
-                else:
-                    sockpath = dotxpra.socket_path(sockpath)
-                sockpaths[sockpath] = options
-            assert sockpaths, "no socket paths to try for %s" % b
-        #expand and remove duplicate paths:
-        tmp = {}
-        for tsp, options in sockpaths.items():
-            sockpath = dotxpra.osexpand(tsp)
-            if sockpath in tmp:
-                log.warn("Warning: skipping duplicate bind path %s", sockpath)
-                continue
-            tmp[sockpath] = options
-        sockpaths = tmp
-        log("sockpaths=%s", sockpaths)
-        #create listeners:
-        if WIN32:
-            from xpra.platform.win32.namedpipes.listener import NamedPipeListener
+    sockpaths = get_bind_sockpaths(bind, session_dir, display_name, dotxpra, uid, gid, prepare_socket_path=prepare_socket_path)
+    log(f"{sockpaths=}")
+    defs: list[SocketListener] = []
+    if not sockpaths:
+        return defs
+
+    def abort() -> None:
+        # undo what we can
+        for sock_def in defs:
+            sock_str = f"{sock_def.socktype} {sock_def.address!r}"
+            try:
+                sock_def.cleanup()
+            except (IndexError, ValueError, OSError):
+                log(f"error cleaning up socket {sock_str}", exc_info=True)
+                log.error(f"Error cleaning up socket {sock_str}:", exc_info=True)
+
+    if WIN32:
+        try:
+            from xpra.platform.win32.namedpipes.listener import NamedPipeListener, DEFAULT_REMOTE
             from xpra.platform.win32.dotxpra import PIPE_PATH
             for sockpath, options in sockpaths.items():
-                npl = NamedPipeListener(sockpath)
+                remote_opt = options.get("remote")
+                remote = DEFAULT_REMOTE if remote_opt is None else str(remote_opt).lower() in TRUE_OPTIONS
+                npl = NamedPipeListener(sockpath, remote=remote)
                 ppath = sockpath
                 if ppath.startswith(PIPE_PATH):
                     ppath = ppath[len(PIPE_PATH):]
-                log.info("created named pipe '%s'", ppath)
-                defs[("named-pipe", npl, sockpath, npl.stop)] = options
-        else:
-            def checkstate(sockpath, state):
-                if state not in (DotXpra.DEAD, DotXpra.UNKNOWN):
-                    if state==DotXpra.INACCESSIBLE:
-                        raise InitException("An xpra server is already running at %s\n" % (sockpath,))
-                    raise InitExit(EXIT_SERVER_ALREADY_EXISTS,
-                                   "You already have an xpra server running at %s\n"
-                                   "  (did you want 'xpra upgrade'?)"
-                                   % (sockpath,))
-            #remove exisiting sockets if clobber is set,
-            #otherwise verify there isn't a server already running
-            #and create the directories for the sockets:
-            unknown = []
-            for sockpath in sockpaths:
-                if clobber and os.path.exists(sockpath):
-                    os.unlink(sockpath)
-                else:
-                    state = dotxpra.get_server_state(sockpath, 1)
-                    log("state(%s)=%s", sockpath, state)
-                    checkstate(sockpath, state)
-                    if state==dotxpra.UNKNOWN:
-                        unknown.append(sockpath)
-                d = os.path.dirname(sockpath)
-                try:
-                    kwargs = {}
-                    if d in ("/var/run/xpra", "/run/xpra"):
-                        #this is normally done by tmpfiles.d,
-                        #but we may need to do it ourselves in some cases:
-                        kwargs["mode"] = SOCKET_DIR_MODE
-                        xpra_gid = get_group_id(SOCKET_DIR_GROUP)
-                        if xpra_gid>0:
-                            kwargs["gid"] = xpra_gid
-                    log("creating sockdir=%s, kwargs=%s" % (d, kwargs))
-                    dotxpra.mksockdir(d, **kwargs)
-                    log("%s permission mask: %s", d, oct(os.stat(d).st_mode))
-                except Exception as e:
-                    log.warn("Warning: failed to create socket directory '%s'", d)
-                    log.warn(" %s", e)
-                    del e
-            #wait for all the unknown ones:
-            log("sockets in unknown state: %s", unknown)
-            if unknown:
-                #re-probe them using threads so we can do them in parallel:
-                threads = []
-                def timeout_probe(sockpath):
-                    #we need a loop because "DEAD" sockets may return immediately
-                    #(ie: when the server is starting up)
-                    start = monotonic_time()
-                    while monotonic_time()-start<WAIT_PROBE_TIMEOUT:
-                        state = dotxpra.get_server_state(sockpath, WAIT_PROBE_TIMEOUT)
-                        log("timeout_probe() get_server_state(%s)=%s", sockpath, state)
-                        if state not in (DotXpra.UNKNOWN, DotXpra.DEAD):
-                            break
-                        sleep(1)
-                log.warn("Warning: some of the sockets are in an unknown state:")
-                for sockpath in unknown:
-                    log.warn(" %s", sockpath)
-                    t = start_thread(timeout_probe, "probe-%s" % sockpath, daemon=True, args=(sockpath,))
-                    threads.append(t)
-                log.warn(" please wait as we allow the socket probing to timeout")
-                #wait for all the threads to do their job:
-                for t in threads:
-                    t.join(WAIT_PROBE_TIMEOUT+1)
-            if sockpaths:
-                #now we can re-check quickly:
-                #(they should all be DEAD or UNKNOWN):
-                for sockpath in sockpaths:
-                    state = dotxpra.get_server_state(sockpath, 1)
-                    log("state(%s)=%s", sockpath, state)
-                    checkstate(sockpath, state)
-                    try:
-                        if os.path.exists(sockpath):
-                            os.unlink(sockpath)
-                    except OSError:
-                        pass
-                #socket permissions:
-                if mmap_group.lower() in TRUE_OPTIONS:
-                    #when using the mmap group option, use '660'
-                    sperms = 0o660
-                else:
-                    #parse octal mode given as config option:
-                    try:
-                        if isinstance(socket_permissions, int):
-                            sperms = socket_permissions
-                        else:
-                            #assume octal string:
-                            sperms = int(socket_permissions, 8)
-                        assert 0<=sperms<=0o777, "invalid socket permission value %s" % oct(sperms)
-                    except ValueError:
-                        raise ValueError("invalid socket permissions "+
-                                         "(must be an octal number): '%s'" % socket_permissions) from None
-                #now try to create all the sockets:
-                for sockpath, options in sockpaths.items():
-                    #create it:
-                    try:
-                        sock, cleanup_socket = create_unix_domain_socket(sockpath, sperms)
-                        log.info("created unix domain socket '%s'", sockpath)
-                        defs[("unix-domain", sock, sockpath, cleanup_socket)] = options
-                    except Exception as e:
-                        handle_socket_error(sockpath, sperms, e)
-                        del e
-    except Exception:
-        for sock, cleanup_socket in defs.items():
+                log.info(f"created named pipe '{ppath}'%s" % (" (remote access enabled)" if remote else ""))
+                defs.append(SocketListener("named-pipe", npl, sockpath, options, npl.stop, noop))
+            return defs
+        except Exception:
+            log("unable to create named pipe listeners", exc_info=True)
+            abort()
+            raise
+
+    sperms = parse_sock_perms(mmap_group, socket_permissions)
+    try:
+        # remove existing sockets if clobber is set,
+        # otherwise verify there isn't a server already running
+        # and create the directories for the sockets:
+        unknown: list[str] = []
+        for sockpath in sockpaths:
+            if clobber and not sockpath.startswith("@") and os.path.exists(sockpath):
+                os.unlink(sockpath)
+            else:
+                state = dotxpra.get_server_state(sockpath, 1)
+                log(f"state({sockpath})={state}")
+                checkstate(sockpath, state)
+                if state == SocketState.UNKNOWN:
+                    unknown.append(sockpath)
+            if not sockpath.startswith("@"):
+                mksockdir(dotxpra, sockpath)
+
+        # wait for all the unknown ones:
+        log(f"sockets in unknown state: {csv(unknown)}")
+        if unknown:
+            reprobe(dotxpra, unknown)
+        # now we can re-check quickly:
+        # (they should all be DEAD or UNKNOWN):
+        remove_dead_sockets(dotxpra, sockpaths.keys())
+        # create all the sockets:
+        for sockpath, options in sockpaths.items():
             try:
-                cleanup_socket()
+                sock, cleanup_socket = create_socket(sockpath, sperms)
             except Exception as e:
-                log.error("Error cleaning up socket %s:", sock)
-                log.error(" %s", e)
+                handle_socket_error(sockpath, sperms, e)
                 del e
+            else:
+                defs.append(SocketListener("socket", sock, sockpath, options, cleanup_socket, noop))
+        show_sockets(defs)
+    except Exception:
+        log("unable to create sockets", exc_info=True)
+        abort()
         raise
     return defs
 
-def handle_socket_error(sockpath, sperms, e):
+
+def show_sockets(created: list[SocketListener]) -> None:
+    addresses = tuple(x.address for x in created)
+    unix = [address for address in addresses if not address.startswith("@")]
+    log = get_network_logger()
+    if unix:
+        log.info("created unix domain sockets:")
+        for cpath in unix:
+            log.info(f" {cpath!r}")
+    if abstract := [address for address in addresses if address.startswith("@")]:
+        log.info("created abstract sockets:")
+        for cpath in abstract:
+            log.info(f" {cpath!r}")
+
+
+def mksockdir(dotxpra, sockpath: str):
+    SOCKET_DIR_GROUP = os.environ.get("XPRA_SOCKET_DIR_GROUP", get_xpra_group())
+    d: str = os.path.dirname(sockpath)
+    log = get_network_logger()
+    try:
+        kwargs = {}
+        if d in GROUP_SOCKET_DIRS:
+            # this is normally done by tmpfiles.d,
+            # but we may need to do it ourselves in some cases:
+            kwargs["mode"] = SOCKET_DIR_MODE
+            xpra_gid = get_group_id(SOCKET_DIR_GROUP)
+            if xpra_gid > 0:
+                kwargs["gid"] = xpra_gid
+        log(f"creating sockdir={d!r}, kwargs={kwargs}")
+        dotxpra.mksockdir(d, **kwargs)
+        log(f"{d!r} permission mask: " + oct(os.stat(d).st_mode))
+    except Exception as e:
+        log.warn(f"Warning: failed to create socket directory {d!r}")
+        log.warn(f" {e}")
+
+
+def parse_sock_perms(mmap_group: str, socket_permissions: str | int) -> int:
+    # socket permissions:
+    if mmap_group.lower() in TRUE_OPTIONS:
+        # when using the mmap group option, use '660'
+        return 0o660
+    # parse octal mode given as config option:
+    try:
+        if isinstance(socket_permissions, int):
+            value = int(socket_permissions)
+        else:
+            # assume octal string:
+            value = int(socket_permissions, 8)
+    except ValueError:
+        raise ValueError("invalid socket permissions "
+                         f"(must be an octal number): {socket_permissions!r}") from None
+    if value < 0 or value > 0o777:
+        raise ValueError(f"invalid socket permission value {value:o}")
+    return value
+
+
+def reprobe(dotxpra, unknown: Sequence[str]) -> None:
+    # re-probe them using threads,
+    # so we can do them in parallel:
+    threads = []
+    log = get_network_logger()
+
+    def timeout_probe(sockpath: str) -> None:
+        # we need a loop because "DEAD" sockets may return immediately
+        # (ie: when the server is starting up)
+        start = monotonic()
+        while monotonic() - start < WAIT_PROBE_TIMEOUT:
+            state = dotxpra.get_server_state(sockpath, WAIT_PROBE_TIMEOUT)
+            log(f"timeout_probe() get_server_state({sockpath!r})={state}")
+            if state not in (SocketState.UNKNOWN, SocketState.DEAD):
+                break
+            sleep(1)
+
+    log.warn("Warning: some of the sockets are in an unknown state:")
+    for sockpath in unknown:
+        log.warn(f" {sockpath!r}")
+        t = start_thread(timeout_probe, f"probe-{sockpath}", daemon=True, args=(sockpath,))
+        threads.append(t)
+    log.warn(" please wait as we allow the socket probing to timeout")
+    # wait for all the threads to do their job:
+    for t in threads:
+        t.join(WAIT_PROBE_TIMEOUT + 1)
+
+
+def remove_dead_sockets(dotxpra, sockpaths: Iterable[str]) -> None:
+    log = get_network_logger()
+    for sockpath in sockpaths:
+        state = dotxpra.get_server_state(sockpath, 1)
+        log(f"state({sockpath})={state}")
+        checkstate(sockpath, state)
+        try:
+            if os.path.exists(sockpath):
+                os.unlink(sockpath)
+        except OSError:
+            log(f"error removing {sockpath!r}", exc_info=True)
+
+
+def get_group_socket_dir(sockpath: str) -> str:
+    path = os.path.normpath(sockpath)
+    return next((d for d in GROUP_SOCKET_DIRS if path.startswith(d + "/")), "")
+
+
+def handle_socket_error(sockpath: str, sperms: int, e) -> None:
     log = get_network_logger()
     log("socket creation error", exc_info=True)
-    if sockpath.startswith("/var/run/xpra") or sockpath.startswith("/run/xpra"):
-        log.info("cannot create group socket '%s'", sockpath)
-        log.info(" %s", e)
-        dirname = sockpath[:sockpath.find("xpra")+len("xpra")]
+    if dirname := get_group_socket_dir(sockpath):
+        log.info(f"cannot create group socket {sockpath!r}")
+        log.info(f" {e}")
         if not os.path.exists(dirname):
-            log.info(" %s does not exist", dirname)
-        #only show extra information if the socket permissions
-        #would have been accessible by the group:
+            log.info(f" {dirname!r} does not exist")
+        # only show extra information if the socket permissions
+        # would be accessible by the group:
         elif POSIX and (sperms & 0o40):
             uid = getuid()
             username = get_username_for_uid(uid)
             groups = get_groups(username)
-            log.info(" user '%s' is a member of groups: %s", username, csv(groups) or "no groups!")
+            log.info(f" user {username!r} is a member of groups: " + (csv(groups) or "no groups!"))
             if "xpra" not in groups:
                 log.info("  add 'xpra' group membership to enable group socket sharing")
             for x in path_permission_info(dirname):
-                log.info("  %s", x)
-    elif sockpath.startswith("/var/run/user") or sockpath.startswith("/run/user"):
-        log.warn("Warning: cannot create socket '%s':", sockpath)
-        log.warn(" %s", e)
-        run_user = sockpath.split("/user")[0]+"/user"
+                log.info(f"  {x}")
+    elif (path := os.path.normpath(sockpath)).startswith(("/run/user/", "/var/run/user/")):
+        log.warn(f"Warning: cannot create socket {sockpath!r}:")
+        log.warn(f" {e}")
+        run_user = path.partition("/user/")[0] + "/user"
         if not os.path.exists(run_user):
-            log.warn(" %s does not exist", run_user)
+            log.warn(f" {run_user} does not exist")
         else:
             log.warn(" ($XDG_RUNTIME_DIR has not been created?)")
     else:
-        log.error("Error: failed to create socket '%s':", sockpath)
-        log.error(" %s", e)
-        raise InitExit(EXIT_SOCKET_CREATION_ERROR,
-                       "failed to create socket %s" % sockpath)
+        log.error(f"Error: failed to create socket {sockpath!r}")
+        log.estr(e)
+        if not sockpath.startswith("@"):
+            raise InitExit(ExitCode.SOCKET_CREATION_ERROR, f"failed to create socket {sockpath}")
 
 
-#warn just once:
-MDNS_WARNING = False
-def mdns_publish(display_name, listen_on, text_dict=None):
-    global MDNS_WARNING
-    if MDNS_WARNING is True:
-        return ()
-    from xpra.log import Logger
-    log = Logger("mdns")
-    log("mdns_publish%s", (display_name, listen_on, text_dict))
+def socket_connect(host: str, port: int, timeout: float = SOCKET_TIMEOUT) -> socket.socket | None:
+    if not 0 < port < 2 ** 16:
+        raise InitException(f"invalid port number: {port}")
+    socktype = socket.SOCK_STREAM
+    family = 0  # 0 means any
     try:
-        from xpra.net import mdns
-        assert mdns
-        from xpra.net.mdns import XPRA_MDNS_TYPE, RFB_MDNS_TYPE
-        PREFER_ZEROCONF = envbool("XPRA_PREFER_ZEROCONF", True)
-        if PREFER_ZEROCONF:
-            from xpra.net.mdns.zeroconf_publisher import ZeroconfPublishers as MDNSPublishers, get_interface_index
-        else:
-            from xpra.net.mdns.avahi_publisher import AvahiPublishers as MDNSPublishers, get_interface_index
-    except ImportError as e:
-        MDNS_WARNING = True
-        log("mdns import failure", exc_info=True)
-        log.warn("Warning: failed to load the mdns publisher")
+        addrinfo = socket.getaddrinfo(host, port, family, socktype)
+    except OSError as e:
+        stypestr = {
+            socket.AF_INET6: "IPv6",
+            socket.AF_INET: "IPv4",
+            0: "any",
+        }.get(family, "")
+        raise InitException(f"cannot get {stypestr} address for {host}:{port} : {e}") from None
+    log = get_network_logger()
+    log("socket_connect%s addrinfo=%s", (host, port), addrinfo)
+    # try each one:
+    for addr in addrinfo:
+        sockaddr = addr[-1]
+        family = addr[0]
+        sock = socket.socket(family, socktype)
+        sock.settimeout(timeout)
         try:
-            einfo = str(e)
-        except Exception:
-            einfo = str(type(e))
-        log.warn(" %s", einfo)
-        log.warn(" either install the 'python-avahi' module")
-        log.warn(" or use the 'mdns=no' option")
-        return ()
-    d = dict(text_dict or {})
-    #ensure we don't have duplicate interfaces:
-    f_listen_on = {}
-    for host, port in listen_on:
-        f_listen_on[(get_interface_index(host), port)] = (host, port)
-    try:
-        name = socket.gethostname()
-    except OSError:
-        name = "Xpra"
-    if display_name and not (OSX or WIN32):
-        name += " %s" % display_name
-    mode = d.get("mode", "tcp")
-    service_type = {"rfb" : RFB_MDNS_TYPE}.get(mode, XPRA_MDNS_TYPE)
-    index = 0
-    aps = []
-    for host, port in listen_on:
-        sn = name
-        mode_str = mode
-        if index>0:
-            mode_str = "%s-%i" % (mode, index+1)
-        if mode not in ("tcp", "rfb"):
-            sn += " (%s)" % mode_str
-        listen = ( (host, port), )
-        index += 1
-        aps.append(MDNSPublishers(listen, sn, service_type=service_type, text_dict=d))
-    return aps
-
-
-SSL_ATTRIBUTES = (
-    "cert", "key", "ca_certs", "ca_data",
-    "protocol",
-    "client_verify_mode", "server_verify_mode", "verify_flags",
-    "check_hostname", "server_hostname",
-    "options", "ciphers",
-    )
-
-def get_ssl_attributes(opts, server_side=True, overrides=None):
-    args = {
-        "server_side"   : server_side,
-        }
-    for attr in SSL_ATTRIBUTES:
-        ssl_attr = "ssl_%s" % attr          #ie: "ssl_ca_certs"
-        option = ssl_attr.replace("_", "-") #ie: "ssl-ca-certs"
-        v = (overrides or {}).get(option)
-        if v is None:
-            v = getattr(opts, ssl_attr)
-        args[attr] = v
-    return args
-
-def ssl_wrap_socket(sock, **kwargs):
-    fn = get_ssl_wrap_socket_fn(**kwargs)
-    return fn(sock)
-
-def get_ssl_wrap_socket_fn(cert=None, key=None, ca_certs=None, ca_data=None,
-                        protocol="TLSv1_2",
-                        client_verify_mode="optional", server_verify_mode="required", verify_flags="X509_STRICT",
-                        check_hostname=False, server_hostname=None,
-                        options="ALL,NO_COMPRESSION", ciphers="DEFAULT",
-                        server_side=True):
-    if server_side and not cert:
-        raise InitException("you must specify an 'ssl-cert' file to use ssl sockets")
-    if server_side:
-        verify_mode = client_verify_mode
-    else:
-        verify_mode = server_verify_mode
-    from xpra.log import Logger
-    ssllog = Logger("ssl")
-    ssllog("get_ssl_wrap_socket_fn%s", (cert, key, ca_certs, ca_data,
-                                    protocol,
-                                    client_verify_mode, server_verify_mode, verify_flags,
-                                    check_hostname, server_hostname,
-                                    options, ciphers,
-                                    server_side))
-    import ssl
-    ssllog(" verify_mode for server_side=%s : %s", server_side, verify_mode)
-    #ca-certs:
-    if ca_certs=="default":
-        ca_certs = None
-    ssllog(" ca_certs=%s", ca_certs)
-    #parse verify-mode:
-    ssl_cert_reqs = getattr(ssl, "CERT_%s" % verify_mode.upper(), None)
-    if ssl_cert_reqs is None:
-        values = [k[len("CERT_"):].lower() for k in dir(ssl) if k.startswith("CERT_")]
-        raise InitException("invalid ssl-server-verify-mode '%s', must be one of: %s" % (verify_mode, csv(values)))
-    ssllog(" cert_reqs=%#x", ssl_cert_reqs)
-    #parse protocol:
-    proto = getattr(ssl, "PROTOCOL_%s" % (protocol.upper().replace("V", "v")), None)
-    if proto is None:
-        values = [k[len("PROTOCOL_"):] for k in dir(ssl) if k.startswith("PROTOCOL_")]
-        raise InitException("invalid ssl-protocol '%s', must be one of: %s" % (protocol, csv(values)))
-    ssllog(" protocol=%#x", proto)
-    #ca_data may be hex encoded:
-    ca_data = parse_encoded_bin_data(ca_data)
-    ssllog(" cadata=%s", ellipsizer(ca_data))
-
-    kwargs = {
-              "server_side"             : server_side,
-              "do_handshake_on_connect" : False,
-              "suppress_ragged_eofs"    : True,
-              }
-    #parse ssl-verify-flags as CSV:
-    ssl_verify_flags = 0
-    for x in verify_flags.split(","):
-        x = x.strip()
-        if not x:
-            continue
-        v = getattr(ssl, "VERIFY_"+x.upper(), None)
-        if v is None:
-            raise InitException("invalid ssl verify-flag: %s" % x)
-        ssl_verify_flags |= v
-    ssllog(" verify_flags=%#x", ssl_verify_flags)
-    #parse ssl-options as CSV:
-    ssl_options = 0
-    for x in options.split(","):
-        x = x.strip()
-        if not x:
-            continue
-        v = getattr(ssl, "OP_"+x.upper(), None)
-        if v is None:
-            raise InitException("invalid ssl option: %s" % x)
-        ssl_options |= v
-    ssllog(" options=%#x", ssl_options)
-
-    context = ssl.SSLContext(proto)
-    context.set_ciphers(ciphers)
-    context.verify_mode = ssl_cert_reqs
-    context.verify_flags = ssl_verify_flags
-    context.options = ssl_options
-    ssllog(" cert=%s, key=%s", cert, key)
-    if cert:
-        SSL_KEY_PASSWORD = os.environ.get("XPRA_SSL_KEY_PASSWORD")
-        ssllog("context.load_cert_chain%s", (cert or None, key or None, SSL_KEY_PASSWORD))
-        context.load_cert_chain(certfile=cert or None, keyfile=key or None, password=SSL_KEY_PASSWORD)
-    if ssl_cert_reqs!=ssl.CERT_NONE:
-        if server_side:
-            purpose = ssl.Purpose.CLIENT_AUTH   #@UndefinedVariable
-        else:
-            purpose = ssl.Purpose.SERVER_AUTH   #@UndefinedVariable
-            context.check_hostname = check_hostname
-            ssllog(" check_hostname=%s, server_hostname=%s", check_hostname, server_hostname)
-            if context.check_hostname:
-                if not server_hostname:
-                    raise InitException("ssl error: check-hostname is set but server-hostname is not")
-                kwargs["server_hostname"] = server_hostname
-        ssllog(" load_default_certs(%s)", purpose)
-        context.load_default_certs(purpose)
-
-        if not ca_certs or ca_certs.lower()=="default":
-            ssllog(" using default certs")
-            #load_default_certs already calls set_default_verify_paths()
-        elif not os.path.exists(ca_certs):
-            raise InitException("invalid ssl-ca-certs file or directory: %s" % ca_certs)
-        elif os.path.isdir(ca_certs):
-            ssllog(" loading ca certs from directory '%s'", ca_certs)
-            context.load_verify_locations(capath=ca_certs)
-        else:
-            ssllog(" loading ca certs from file '%s'", ca_certs)
-            assert os.path.isfile(ca_certs), "'%s' is not a valid ca file" % ca_certs
-            context.load_verify_locations(cafile=ca_certs)
-        #handle cadata:
-        if ca_data:
-            #PITA: because of a bug in the ssl module, we can't pass cadata,
-            #so we use a temporary file instead:
-            import tempfile
-            with tempfile.NamedTemporaryFile(prefix='cadata') as f:
-                ssllog(" loading cadata '%s'", ellipsizer(ca_data))
-                ssllog(" using temporary file '%s'", f.name)
-                f.file.write(ca_data)
-                f.file.flush()
-                context.load_verify_locations(cafile=f.name)
-    elif check_hostname and not server_side:
-        ssllog("cannot check hostname client side with verify mode %s", verify_mode)
-    wrap_socket = context.wrap_socket
-    def do_wrap_socket(tcp_socket):
-        assert tcp_socket
-        ssllog("do_wrap_socket(%s)", tcp_socket)
-        if WIN32:
-            #on win32, setting the tcp socket to blocking doesn't work?
-            #we still hit the following errors that we need to retry:
-            from xpra.net import bytestreams
-            bytestreams.CAN_RETRY_EXCEPTIONS = (ssl.SSLWantReadError, ssl.SSLWantWriteError)
-        else:
-            tcp_socket.setblocking(True)
-        try:
-            ssl_sock = wrap_socket(tcp_socket, **kwargs)
-        except Exception as e:
-            ssllog.debug("wrap_socket(%s, %s)", tcp_socket, kwargs, exc_info=True)
-            SSLEOFError = getattr(ssl, "SSLEOFError", None)
-            if SSLEOFError and isinstance(e, SSLEOFError):
-                return None
-            raise InitExit(EXIT_SSL_FAILURE, "Cannot wrap socket %s: %s" % (tcp_socket, e))
-        if not server_side:
-            try:
-                ssl_sock.do_handshake(True)
-            except Exception as e:
-                ssllog.debug("do_handshake", exc_info=True)
-                SSLEOFError = getattr(ssl, "SSLEOFError", None)
-                if SSLEOFError and isinstance(e, SSLEOFError):
-                    return None
-                status = EXIT_SSL_FAILURE
-                SSLCertVerificationError = getattr(ssl, "SSLCertVerificationError", None)
-                if SSLCertVerificationError and isinstance(e, SSLCertVerificationError):
-                    try:
-                        msg = e.args[1].split(":", 2)[2]
-                    except (ValueError, IndexError):
-                        msg = str(e)
-                    status = EXIT_SSL_CERTIFICATE_VERIFY_FAILURE
-                    #ssllog.warn("host failed SSL verification: %s", msg)
-                else:
-                    msg = str(e)
-                raise InitExit(status, "SSL handshake failed: %s" % msg)
-        return ssl_sock
-    return do_wrap_socket
+            log("socket.connect(%s)", sockaddr)
+            sock.connect(sockaddr)
+            sock.settimeout(None)
+            return sock
+        except OSError:
+            log("failed to connect using %s%s for %s", sock.connect, sockaddr, addr, exc_info=True)
+            noerr(sock.close)
+    return None

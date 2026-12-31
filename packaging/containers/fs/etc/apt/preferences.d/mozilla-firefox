@@ -1,0 +1,5 @@
+# prefer the packages from Mozilla over the distribution ones,
+# ie: Ubuntu's firefox package which installs the snap
+Package: *
+Pin: origin packages.mozilla.org
+Pin-Priority: 1000

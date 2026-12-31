@@ -5,9 +5,10 @@
 
 
 import sys
-from xpra.net.vsock import bind_vsocket, CID_HOST, PORT_ANY       #@UnresolvedImport
 
+from xpra.net.vsock import bind_vsocket, CID_HOST, PORT_ANY       #@UnresolvedImport
 from xpra.log import Logger
+
 log = Logger("network")
 
 
@@ -29,16 +30,15 @@ def main(args):
         import time
         start = time.time()
         while True:
-            buf = connection.recv(1024*1024)
-            if buf:
+            if buf := connection.recv(1024*1024):
                 log("got data: %s" % len(buf))
                 l += len(buf)
                 now = time.time()
                 log("speed=%iMB/s", (l/1024/1024/(now-start)))
             else:
-                break
+                return 0
         connection.send("hello")
-    return 0
+
 
 if __name__ == "__main__":
     sys.exit(main(sys.argv[1:]))

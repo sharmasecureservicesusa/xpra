@@ -1,1045 +1,900 @@
-# -*- coding: utf-8 -*-
 # This file is part of Xpra.
-# Copyright (C) 2010-2020 Antoine Martin <antoine@xpra.org>
+# Copyright (C) 2010 Antoine Martin <antoine@xpra.org>
 # Copyright (C) 2008 Nathaniel Smith <njs@pobox.com>
 # Xpra is released under the terms of the GNU GPL v2, or, at your option, any
 # later version. See the file COPYING for details.
 
-# DO NOT IMPORT GTK HERE: see
-#  http://lists.partiwm.org/pipermail/parti-discuss/2008-September/000041.html
-#  http://lists.partiwm.org/pipermail/parti-discuss/2008-September/000042.html
-# (also do not import anything that imports gtk)
-import sys
-import os.path
-import atexit
-import datetime
-import traceback
+# pylint: disable=import-outside-toplevel
 
-from xpra.scripts.main import (
-    info, warn,
-    no_gtk, bypass_no_gtk,
-    validate_encryption, parse_env, configure_env,
-    stat_X11_display, get_xpra_sessions,
-    )
-from xpra.scripts.config import InitException, FALSE_OPTIONS, parse_bool
-from xpra.common import CLOBBER_USE_DISPLAY, CLOBBER_UPGRADE
-from xpra.exit_codes import EXIT_VFB_ERROR, EXIT_OK
-from xpra.os_util import (
-    SIGNAMES, POSIX, WIN32, OSX,
-    FDChangeCaptureContext,
-    force_quit,
-    get_rand_chars,
-    get_username_for_uid, get_home_for_uid, get_shell_for_uid, getuid, setuidgid,
-    get_hex_uuid, get_status_output, strtobytes, bytestostr, get_util_logger, osexpand,
-    )
-from xpra.util import envbool, unsetenv, noerr
+import sys
+import shlex
+import os.path
+import datetime
+from dataclasses import dataclass
+from typing import Final
+from collections.abc import Callable
+from subprocess import Popen
+
+from xpra.util.io import warn, error, wait_for_socket, which
+from xpra.util.parsing import FALSE_OPTIONS, parse_str_dict, str_to_bool, parse_bool_or
+from xpra.scripts.parsing import MODE_ALIAS, parse_env
+from xpra.scripts.common import nox
+from xpra.scripts.sessions import get_xpra_sessions
+from xpra.config import InitException, InitInfo, InitExit
+from xpra.config.types import OPTION_TYPES, CLIENT_OPTIONS
+from xpra.config.fixup import fixup_options
+from xpra.common import noerr
+from xpra.server import CLOBBER_UPGRADE, CLOBBER_USE_DISPLAY, is_virtual_session
+from xpra.net.constants import SocketState, ConnectionMessage
+from xpra.exit_codes import ExitCode, ExitValue
+from xpra.os_util import POSIX, LINUX, WIN32, OSX, getuid, get_hex_uuid
+from xpra.util.str_fn import csv
+from xpra.util.io import stderr_print
+from xpra.util.env import envbool, envint, osexpand, get_saved_env, get_saved_env_var, OSEnvContext
+from xpra.util.child_reaper import get_child_reaper
 from xpra.platform.dotxpra import DotXpra
 
+DESKTOP_GREETER = envbool("XPRA_DESKTOP_GREETER", True)
+HARDENING = envbool("XPRA_HARDENING", True)
+SYSTEM_DBUS_SOCKET = "/run/dbus/system_bus_socket"
+# how long to retry a system socket which refuses connections before treating it as stale,
+# long enough for a daemon that is starting to call `listen()` after `bind()`:
+STALE_SOCKET_TIMEOUT = 0.1
 
-_cleanups = []
-def run_cleanups():
-    global _cleanups
-    cleanups = _cleanups
-    _cleanups = []
-    for c in cleanups:
-        try:
-            c()
-        except Exception:
-            print("error running cleanup %s" % c)
-            traceback.print_exception(*sys.exc_info())
-
-_when_ready = []
-
-def add_when_ready(f):
-    _when_ready.append(f)
-
-def add_cleanup(f):
-    _cleanups.append(f)
+# the display backends that the non-shadow servers can use:
+SERVER_BACKENDS: dict[str, str] = {
+    "auto": "automatic runtime detection",
+    "gtk": "use the GTK bindings, with a virtual X11 display",
+    "x11": "use the X11 bindings directly, with a virtual X11 display",
+    "wayland": "run a wayland compositor",
+}
 
 
-def deadly_signal(signum):
-    info("got deadly signal %s, exiting\n" % SIGNAMES.get(signum, signum))
-    run_cleanups()
-    # This works fine in tests, but for some reason if I use it here, then I
-    # get bizarre behavior where the signal handler runs, and then I get a
-    # KeyboardException (?!?), and the KeyboardException is handled normally
-    # and exits the program (causing the cleanup handlers to be run again):
-    #signal.signal(signum, signal.SIG_DFL)
-    #kill(os.getpid(), signum)
-    force_quit(128 + signum)
-
-
-def _root_prop_set(prop_name, ptype="u32", value=0):
-    from xpra.gtk_common.gtk_util import get_default_root_window
-    from xpra.x11.gtk_x11.prop import prop_set
-    prop_set(get_default_root_window(), prop_name, ptype, value)
-def _root_prop_get(prop_name, ptype="u32"):
-    from xpra.gtk_common.gtk_util import get_default_root_window
-    from xpra.x11.gtk_x11.prop import prop_get
-    try:
-        return prop_get(get_default_root_window(), prop_name, ptype)
-    except Exception:
-        return None
-
-def _save_int(prop_name, pid):
-    _root_prop_set(prop_name, "u32", pid)
-
-def _get_int(prop_name):
-    return _root_prop_get(prop_name, "u32")
-
-def _save_str(prop_name, s):
-    _root_prop_set(prop_name, "latin1", s)
-
-def _get_str(prop_name):
-    v = _root_prop_get(prop_name, "latin1")
-    if v is not None:
-        return v.encode("latin1")
-    return v
-
-
-def save_xvfb_pid(pid):
-    _save_int("XPRA_XVFB_PID", pid)
-
-def get_xvfb_pid():
-    #lookup the legacy name too:
-    return _get_int("XPRA_XVFB_PID") or _get_int("_XPRA_SERVER_PID")
-
-
-def save_uinput_id(uuid):
-    _save_str("_XPRA_UINPUT_ID", (uuid or b"").decode())
-
-#def get_uinput_id():
-#    return _get_str("_XPRA_UINPUT_ID")
-
-
-def validate_pixel_depth(pixel_depth, starting_desktop=False):
-    try:
-        pixel_depth = int(pixel_depth)
-    except ValueError:
-        raise InitException("invalid value '%s' for pixel depth, must be a number" % pixel_depth) from None
-    if pixel_depth==0:
-        pixel_depth = 24
-    if pixel_depth not in (8, 16, 24, 30):
-        raise InitException("invalid pixel depth: %s" % pixel_depth)
-    if not starting_desktop and pixel_depth==8:
-        raise InitException("pixel depth 8 is only supported in 'start-desktop' mode")
-    return pixel_depth
-
-
-def display_name_check(display_name):
+def display_name_check(display_name: str) -> None:
     """ displays a warning
         when a low display number is specified """
     if not display_name.startswith(":"):
         return
-    n = display_name[1:].split(".")[0]    #ie: ":0.0" -> "0"
+    n = display_name[1:].split(".")[0]  # ie: ":0.0" -> "0"
     try:
         dno = int(n)
     except (ValueError, TypeError):
-        raise InitException("invalid display number %r" % n) from None
+        raise InitExit(ExitCode.NO_DISPLAY, f"invalid display number {n}") from None
     else:
-        if 0<=dno<10:
-            warn("WARNING: low display number: %s" % dno)
+        if 0 <= dno < 10:
+            warn(f"WARNING: low display number: {dno}")
             warn(" You are attempting to run the xpra server")
-            warn(" against a low X11 display number: '%s'." % (display_name,))
+            warn(f" against a low X11 display number: {display_name!r}")
             warn(" This is generally not what you want.")
             warn(" You should probably use a higher display number")
             warn(" just to avoid any confusion and this warning message.")
 
 
-def print_DE_warnings():
-    de = os.environ.get("XDG_SESSION_DESKTOP") or os.environ.get("SESSION_DESKTOP")
+def print_DE_warnings() -> None:
+    de = os.environ.get("XDG_SESSION_DESKTOP", "") or os.environ.get("SESSION_DESKTOP", "")
     if not de:
         return
-    log = get_util_logger()
-    log.warn("Warning: xpra start from an existing '%s' desktop session", de)
+    from xpra.log import Logger
+    log = Logger("server")
+    log.warn(f"Warning: xpra start from an existing {de!r} desktop session")
     log.warn(" without using dbus-launch,")
     log.warn(" notifications forwarding may not work")
     log.warn(" try using a clean environment, a dedicated user,")
     log.warn(" or disable xpra's notifications option")
 
 
-def sanitize_env():
-    #we don't want client apps to think these mean anything:
-    #(if set, they belong to the desktop the server was started from)
-    #TODO: simply whitelisting the env would be safer/better
-    unsetenv("DESKTOP_SESSION",
-             "GDMSESSION",
-             "GNOME_DESKTOP_SESSION_ID",
-             "SESSION_MANAGER",
-             "XDG_VTNR",
-             #we must keep this value on Debian / Ubuntu
-             #to avoid breaking menu loading:
-             #"XDG_MENU_PREFIX",
-             "XDG_CURRENT_DESKTOP",
-             "XDG_SESSION_DESKTOP",
-             "XDG_SESSION_TYPE",
-             "XDG_SESSION_ID",
-             "XDG_SEAT",
-             "XDG_VTNR",
-             "QT_GRAPHICSSYSTEM_CHECKED",
-             "CKCON_TTY",
-             "CKCON_X11_DISPLAY",
-             "CKCON_X11_DISPLAY_DEVICE",
-             "WAYLAND_DISPLAY",
-             )
-
-def configure_imsettings_env(input_method):
-    im = (input_method or "").lower()
-    if im in ("none", "no"):
-        #the default: set DISABLE_IMSETTINGS=1, fallback to xim
-        #that's because the 'ibus' 'immodule' breaks keyboard handling
-        #unless its daemon is also running - and we don't know if it is..
-        imsettings_env(True, "xim", "xim", "xim", "none", "@im=none")
-    elif im=="keep":
-        #do nothing and keep whatever is already set, hoping for the best
-        pass
-    elif im in ("xim", "ibus", "scim", "uim"):
-        #ie: (False, "ibus", "ibus", "IBus", "@im=ibus")
-        imsettings_env(True, im.lower(), im.lower(), im.lower(), im, "@im=%s" % im.lower())
-    else:
-        v = imsettings_env(True, im.lower(), im.lower(), im.lower(), im, "@im=%s" % im.lower())
-        warn("using input method settings: %s" % str(v))
-        warn("unknown input method specified: %s" % input_method)
-        warn(" if it is correct, you may want to file a bug to get it recognized")
-
-def imsettings_env(disabled, gtk_im_module, qt_im_module, clutter_im_module, imsettings_module, xmodifiers):
-    #for more information, see imsettings:
-    #https://code.google.com/p/imsettings/source/browse/trunk/README
-    if disabled is True:
-        os.environ["DISABLE_IMSETTINGS"] = "1"                  #this should override any XSETTINGS too
-    elif disabled is False and ("DISABLE_IMSETTINGS" in os.environ):
-        del os.environ["DISABLE_IMSETTINGS"]
-    v = {
-         "GTK_IM_MODULE"      : gtk_im_module,            #or "gtk-im-context-simple"?
-         "QT_IM_MODULE"       : qt_im_module,             #or "simple"?
-         "QT4_IM_MODULE"      : qt_im_module,
-         "CLUTTER_IM_MODULE"  : clutter_im_module,
-         "IMSETTINGS_MODULE"  : imsettings_module,        #or "xim"?
-         "XMODIFIERS"         : xmodifiers,
-         #not really sure what to do with those:
-         #"IMSETTINGS_DISABLE_DESKTOP_CHECK"   : "true",   #
-         #"IMSETTINGS_INTEGRATE_DESKTOP" : "no"}           #we're not a real desktop
-        }
-    os.environ.update(v)
-    return v
-
-def create_runtime_dir(xrd, uid, gid):
-    if not POSIX or OSX or getuid()!=0 or (uid==0 and gid==0):
-        return
-    #workarounds:
-    #* some distros don't set a correct value,
-    #* or they don't create the directory for us,
-    #* or pam_open is going to create the directory but needs time to do so..
-    if xrd and xrd.endswith("/user/0"):
-        #don't keep root's directory, as this would not work:
-        xrd = None
-    if not xrd:
-        #find the "/run/user" directory:
-        run_user = "/run/user"
-        if not os.path.exists(run_user):
-            run_user = "/var/run/user"
-        if os.path.exists(run_user):
-            xrd = os.path.join(run_user, str(uid))
-    if not xrd:
-        return None
-    if not os.path.exists(xrd):
-        os.mkdir(xrd, 0o700)
-        os.lchown(xrd, uid, gid)
-    xpra_dir = os.path.join(xrd, "xpra")
-    if not os.path.exists(xpra_dir):
-        os.mkdir(xpra_dir, 0o700)
-        os.lchown(xpra_dir, uid, gid)
-    return xrd
-
-
-def guess_xpra_display(socket_dir, socket_dirs):
-    dotxpra = DotXpra(socket_dir, socket_dirs)
+def guess_xpra_display(socket_dirs) -> str:
+    dotxpra = DotXpra(socket_dirs)
     results = dotxpra.sockets()
-    live = [display for state, display in results if state==DotXpra.LIVE]
+    live = [display for state, display in results if state == SocketState.LIVE]
     if not live:
-        raise InitException("no existing xpra servers found")
-    if len(live)>1:
-        raise InitException("too many existing xpra servers found, cannot guess which one to use")
+        raise InitExit(ExitCode.SERVER_NOT_FOUND, "no existing xpra servers found")
+    if len(live) > 1:
+        raise InitExit(ExitCode.SERVER_NOT_FOUND, "too many existing xpra servers found, cannot guess which one to use")
     return live[0]
 
 
-def show_encoding_help(opts):
-    #avoid errors and warnings:
+def backend_status(check: Callable[[], bool]) -> str:
+    try:
+        return "available" if check() else "not available"
+    except ImportError as e:
+        return f"not installed: {e}"
+    except Exception as e:
+        return f"not available: {e}"
+
+
+def show_backend_help(mode: str) -> int:
+    # the `expand` server only uses a capture backend on MS Windows,
+    # the posix one uses an EVDI virtual display:
+    if mode.startswith("shadow") or (mode == "expand" and WIN32):
+        from xpra.platform.shadow_server import SHADOW_OPTIONS
+        from xpra.server.shadow.common import backend_description
+        print(f"{mode!r} mode supports the following capture backends:")
+        for backend, check in SHADOW_OPTIONS.items():
+            print(" * %s : %s (%s)" % (backend.ljust(10), backend_description(backend), backend_status(check)))
+        return 0
+    if POSIX and not OSX and mode not in ("proxy", "encoder", "runner"):
+        # ie: "seamless", "desktop", "monitor" and the "upgrade" variants
+        print(f"{mode!r} mode supports the following display backends:")
+        for backend, description in SERVER_BACKENDS.items():
+            print(" * %s : %s" % (backend.ljust(10), description))
+        return 0
+    print(f"the 'backend' option is not used in {mode!r} mode")
+    return 0
+
+
+def show_encoding_help(opts) -> int:
+    # avoid errors and warnings:
+    opts.pidfile = None
     opts.encoding = ""
     opts.clipboard = False
     opts.notifications = False
     print("xpra server supports the following encodings:")
     print("(please wait, encoder initialization may take a few seconds)")
-    #disable info logging which would be confusing here
+    # disable info logging which would be confusing here
     from xpra.log import get_all_loggers, set_default_level
     import logging
     set_default_level(logging.WARN)
     logging.root.setLevel(logging.WARN)
     for x in get_all_loggers():
-        if x.logger.getEffectiveLevel()==logging.INFO:
-            x.logger.setLevel(logging.WARN)
-    from xpra.server.server_base import ServerBase
+        if x.getEffectiveLevel() == logging.INFO:
+            x.setLevel(logging.WARN)
+    from xpra.server import features as sf
+    sf.pulseaudio = sf.audio = sf.av_sync = False
+    sf.clipboard = sf.command = sf.control = sf.dbus = sf.file = sf.printer = sf.debug = False
+    sf.keyboard = sf.mouse = False
+    sf.mmap = sf.logging = sf.ping = sf.bandwidth = sf.notification = sf.rfb = sf.shell = sf.webcam = False
+    from xpra.server.base import ServerBase
     sb = ServerBase()
     sb.init(opts)
-    from xpra.codecs.codec_constants import PREFERRED_ENCODING_ORDER, HELP_ORDER
+    from xpra.codecs.constants import PREFERRED_ENCODING_ORDER, HELP_ORDER
     if "help" in opts.encodings:
         sb.allowed_encodings = PREFERRED_ENCODING_ORDER
-    from xpra.server.mixins.encoding_server import EncodingServer
+    from xpra.server.subsystem.encoding import EncodingServer
     assert isinstance(sb, EncodingServer)
-    EncodingServer.threaded_setup(sb)
+    EncodingServer.setup(sb)
     from xpra.codecs.loader import encoding_help
     for e in (x for x in HELP_ORDER if x in sb.encodings):
-        print(" * %s" % encoding_help(e))
+        print(" * " + encoding_help(e))
     return 0
 
 
-def set_server_features(opts):
-    def b(v):
-        return str(v).lower() not in FALSE_OPTIONS
-    #turn off some server mixins:
-    from xpra.server import server_features
-    impwarned = []
-    def impcheck(*modules):
-        for mod in modules:
-            try:
-                __import__("xpra.%s" % mod, {}, {}, [])
-            except ImportError:
-                if mod not in impwarned:
-                    impwarned.append(mod)
-                    log = get_util_logger()
-                    log.warn("Warning: missing %s module", mod)
-                return False
-        return True
-    server_features.notifications   = opts.notifications and impcheck("notifications")
-    server_features.webcam          = b(opts.webcam) and impcheck("codecs")
-    server_features.clipboard       = b(opts.clipboard) and impcheck("clipboard")
-    server_features.audio           = (b(opts.speaker) or b(opts.microphone)) and impcheck("sound")
-    server_features.av_sync         = server_features.audio and b(opts.av_sync)
-    server_features.fileprint       = b(opts.printing) or b(opts.file_transfer)
-    server_features.mmap            = b(opts.mmap)
-    server_features.input_devices   = not opts.readonly and impcheck("keyboard")
-    server_features.commands        = impcheck("server.control_command")
-    server_features.dbus            = opts.dbus_proxy and impcheck("dbus", "server.dbus")
-    server_features.encoding        = impcheck("codecs")
-    server_features.logging         = b(opts.remote_logging)
-    #server_features.network_state   = ??
-    server_features.shell           = envbool("XPRA_SHELL", True)
-    server_features.display         = opts.windows
-    server_features.windows         = opts.windows and impcheck("codecs")
-    server_features.rfb             = b(opts.rfb_upgrade) and impcheck("server.rfb")
+def make_server_app(mode_attrs: dict[str, str], opts, clobber: int, mode: str,
+                    display_name: str):
+    if "backend" not in mode_attrs:
+        mode_attrs["backend"] = opts.backend
+    if mode.startswith("upgrade"):
+        # callers should have resolved the mode of the session being upgraded,
+        # fall back to the default mode if they haven't:
+        mode = mode.removeprefix("upgrade-")
+        if mode == "upgrade":
+            mode = "seamless"
+    if mode.startswith("shadow"):
+        # "shadow"        -> multi-window=True,  capture all monitors
+        # "shadow-screen" -> multi-window=False, capture all monitors as one surface
+        # "shadow-device" -> multi-window=True,  display_name is a device spec e.g. "vdd:0"
+        if mode == "shadow-device":
+            mode_attrs["device"] = display_name
+            mode_attrs["multi-window"] = "True"
+        else:
+            mode_attrs["multi-window"] = str(mode == "shadow")
+        from xpra.platform.shadow_server import ShadowServer
+        return ShadowServer(display_name, mode_attrs)
+    if mode == "proxy":
+        # the proxy server is non-interactive: ensure no dialogs (pinentry, GUI prompts,
+        # challenge prompts) can be triggered by anything we import or call below.
+        # Set this before any xpra import so module-level reads (e.g. SKIP_UI in
+        # xpra.scripts.pinentry) see it.
+        os.environ.setdefault("XPRA_SKIP_UI", "1")
+        from xpra.platform.proxy_server import ProxyServer
+        return ProxyServer()
+    if mode == "expand":
+        if WIN32:
+            # win32 expand re-uses the shadow server scaffolding (parsec-vdd):
+            from xpra.platform.win32.expand_server import ExpandServer as Win32ExpandServer
+            return Win32ExpandServer(display_name, mode_attrs)
+        from xpra.x11.server.expand import ExpandServer
+        return ExpandServer(mode_attrs)
+    if mode == "encoder":
+        from xpra.server.encoder.server import EncoderServer
+        return EncoderServer()
+    if mode == "runner":
+        with OSEnvContext():
+            # unit test env var would inject SignalEmitter class twice:
+            os.environ.pop("XPRA_UNIT_TEST", None)
+            from xpra.server.runner.server import RunnerServer
+            return RunnerServer()
+    if mode == "seamless":
+        if opts.backend == "wayland":
+            from xpra.wayland.server.seamless import WaylandSeamlessServer
+            return WaylandSeamlessServer()
+        from xpra.x11.server.seamless import SeamlessServer
+        return SeamlessServer(clobber)
+    if mode == "desktop":
+        from xpra.x11.desktop.desktop_server import XpraDesktopServer
+        return XpraDesktopServer()
+    assert mode == "monitor"
+    from xpra.x11.desktop.monitor_server import XpraMonitorServer
+    return XpraMonitorServer()
 
 
-def make_desktop_server():
-    from xpra.x11.desktop_server import XpraDesktopServer
-    return XpraDesktopServer()
-
-def make_server(clobber):
-    from xpra.x11.server import XpraServer
-    return XpraServer(clobber)
-
-def make_shadow_server():
-    from xpra.platform.shadow_server import ShadowServer
-    return ShadowServer()
-
-def make_proxy_server():
-    from xpra.platform.proxy_server import ProxyServer
-    return ProxyServer()
-
-
-def verify_display(xvfb=None, display_name=None, shadowing=False, log_errors=True, timeout=None):
-    #check that we can access the X11 display:
+def verify_display(xvfb=None, display_name=None, shadowing=False, log_errors=True, timeout=None) -> bool:
+    # check that we can access the X11 display:
+    from xpra.log import Logger
+    log = Logger("screen", "x11")
+    log("verify_display%s", (xvfb, display_name, shadowing, log_errors, timeout))
     from xpra.x11.vfb_util import verify_display_ready, VFB_WAIT
     if timeout is None:
         timeout = VFB_WAIT
     if not verify_display_ready(xvfb, display_name, shadowing, log_errors, timeout):
-        return 1
-    from xpra.log import Logger
-    log = Logger("screen", "x11")
-    log("X11 display is ready")
-    no_gtk()
-    from xpra.x11.gtk_x11.gdk_display_source import verify_gdk_display
-    display = verify_gdk_display(display_name)
-    if not display:
-        return 1
-    log("GDK can access the display")
-    return 0
+        return False
+    log(f"X11 display {display_name!r} is ready")
+    return True
 
-def do_run_server(error_cb, opts, mode, xpra_file, extra_args, desktop_display=None, progress_cb=None):
-    assert mode in (
-        "start", "start-desktop",
-        "upgrade", "upgrade-desktop",
-        "shadow", "proxy",
-        )
 
-    def _progress(i, msg):
-        if progress_cb:
-            progress_cb(i, msg)
-    progress = _progress
+def is_splash_enabled(mode: str, daemon: bool, splash: bool, display: str) -> bool:
+    from xpra.server.subsystem.splash import is_splash_enabled as splash_enabled
+    return splash_enabled(mode, daemon, splash, display)
 
-    progress(10, "initializing environment")
+
+def request_exit(uri: str) -> bool:
+    from xpra.platform.paths import get_xpra_command
+    cmd = get_xpra_command() + ["exit", uri]
+    env = os.environ.copy()
+    # don't wait too long:
+    env["XPRA_CONNECT_TIMEOUT"] = "5"
+    # don't log disconnect message
+    env["XPRA_LOG_DISCONNECT"] = "0"
+    env["XPRA_EXIT_MESSAGE"] = str(ConnectionMessage.SERVER_UPGRADE)
     try:
-        cwd = os.getcwd()
-    except OSError:
-        cwd = os.path.expanduser("~")
-        warn("current working directory does not exist, using '%s'\n" % cwd)
-    validate_encryption(opts)
-    if opts.encoding=="help" or "help" in opts.encodings:
-        return show_encoding_help(opts)
+        p = Popen(cmd, env=env)
+        p.wait()
+    except OSError as e:
+        stderr_print("Error: failed to 'exit' the server to upgrade")
+        stderr_print(f" {e}")
+        return False
+    return p.poll() in (ExitCode.OK, ExitCode.UPGRADE)
 
-    #remove anything pointing to dbus from the current env
-    #(so we only detect a dbus instance started by pam,
+
+def trymkdir(path: str, mode=0o755) -> None:
+    if not os.path.exists(path):
+        try:
+            os.mkdir(path, mode)
+        except OSError as e:
+            warn(f"Warning: failed to create {path!r} {e}")
+
+
+def ensure_machine_id() -> None:
+    # dbus reads `/var/lib/dbus/machine-id` and falls back to `/etc/machine-id`,
+    # so we only create one if neither exists, otherwise we would end up with two different ids:
+    ETC_MACHINE_ID: Final[str] = "/etc/machine-id"
+    DBUS_MACHINE_ID: Final[str] = "/var/lib/dbus/machine-id"
+    from xpra.util.io import load_binary_file
+    machine_ids = {filename: load_binary_file(filename).strip() for filename in (ETC_MACHINE_ID, DBUS_MACHINE_ID)}
+    found = {mid for mid in machine_ids.values() if mid}
+    if len(found) > 1:
+        warn(f"Warning: {ETC_MACHINE_ID!r} and {DBUS_MACHINE_ID!r} do not match")
+    if found:
+        return
+    import uuid
+    machine_id = uuid.uuid4().hex
+    for filename in (ETC_MACHINE_ID, DBUS_MACHINE_ID):
+        try:
+            trymkdir(os.path.dirname(os.path.dirname(filename)))
+            trymkdir(os.path.dirname(filename))
+            with open(filename, "w") as f:
+                f.write(machine_id + "\n")
+            warn(f"initialized machine-id {machine_id} in {filename!r}")
+            return
+        except OSError as e:
+            warn(f"unable to create {filename!r}: {e}")
+
+
+def get_system_dbus_pidfile() -> str:
+    # ie: "/run/dbus/pid" or "/run/dbus/dbus.pid", the last one defined wins:
+    import re
+    from xpra.util.io import load_binary_file
+    pidfile = ""
+    for conf in ("/usr/share/dbus-1/system.conf", "/etc/dbus-1/system.conf", "/etc/dbus-1/system-local.conf"):
+        data = load_binary_file(conf).decode("utf8", errors="ignore")
+        for match in re.finditer(r"<pidfile>\s*([^<]+?)\s*</pidfile>", data):
+            pidfile = match.group(1)
+    return pidfile
+
+
+def clean_stale_system_dbus_pidfile() -> None:
+    # `dbus-daemon` refuses to start if its pidfile exists,
+    # ie: left behind on a persistent `/run` volume after a container restart:
+    pidfile = get_system_dbus_pidfile()
+    if not pidfile or not os.path.exists(pidfile):
+        return
+    from xpra.util.pid import load_pid
+    from xpra.util.io import load_binary_file
+    pid = load_pid(pidfile)
+    # pids are reused when the container restarts with a new pid namespace,
+    # so verify that this is still a `dbus-daemon` process:
+    if pid and load_binary_file(f"/proc/{pid}/comm").strip() == b"dbus-daemon":
+        warn(f"Warning: the system dbus-daemon is still running with pid {pid}, but its socket is not responding")
+        return
+    try:
+        os.unlink(pidfile)
+        warn(f"removed stale system dbus-daemon pidfile {pidfile!r}")
+    except OSError as e:
+        warn(f"Warning: failed to remove stale pidfile {pidfile!r}: {e}")
+
+
+def start_dbus() -> None:
+    ROOT: bool = POSIX and getuid() == 0
+    SYSTEM_DBUS = envbool("XPRA_SYSTEM_DBUS", ROOT)
+    SYSTEM_DBUS_TIMEOUT = envint("XPRA_SYSTEM_DBUS_TIMEOUT", 5)
+    # only wait for an existing socket, there is no point in waiting for one that does not exist yet:
+    if SYSTEM_DBUS and not (os.path.exists(SYSTEM_DBUS_SOCKET) and wait_for_socket(SYSTEM_DBUS_SOCKET, SYSTEM_DBUS_TIMEOUT, STALE_SOCKET_TIMEOUT)):
+        ensure_machine_id()
+        trymkdir("/run/dbus")
+        clean_stale_system_dbus_pidfile()
+        dbus_daemon = which("dbus-daemon")
+        if not dbus_daemon:
+            error("Error: unable to start the system dbus daemon")
+            error(" `dbus-daemon` command not found")
+            error(" install dbus, or use `XPRA_SYSTEM_DBUS=0` to skip it")
+            return
+        try:
+            Popen([dbus_daemon, "--system", "--fork"]).wait()
+        except OSError as e:
+            error("Error: failed to start the system dbus daemon")
+            error(f" {e}")
+            error(" use `XPRA_SYSTEM_DBUS=0` to skip it")
+            return
+        if not wait_for_socket(SYSTEM_DBUS_SOCKET, SYSTEM_DBUS_TIMEOUT):
+            warn("dbus-daemon failed to start")
+        else:
+            warn("started system dbus daemon")
+
+
+def start_cupsd() -> None:
+    ROOT: bool = POSIX and getuid() == 0
+    SYSTEM_CUPS = envbool("XPRA_SYSTEM_CUPS", ROOT)
+    SYSTEM_CUPS_TIMEOUT = envint("XPRA_SYSTEM_CUPS_TIMEOUT", 5)
+    SYSTEM_CUPS_SOCKET = "/run/cups/cups.sock"
+    if SYSTEM_CUPS and not (os.path.exists(SYSTEM_CUPS_SOCKET) and wait_for_socket(SYSTEM_CUPS_SOCKET, SYSTEM_CUPS_TIMEOUT, STALE_SOCKET_TIMEOUT)):
+        trymkdir("/run/cups")
+        cupsd = which("cupsd")
+        if not cupsd:
+            warn("Warning: unable to launch `cupsd`, command not found")
+        else:
+            Popen([cupsd]).wait()
+            if not wait_for_socket(SYSTEM_CUPS_SOCKET, SYSTEM_CUPS_TIMEOUT):
+                warn("cupsd failed to start")
+            else:
+                warn("started system cupsd daemon")
+
+
+@dataclass
+class VFBStartResult:
+    xvfb: Popen | None
+    xvfb_pid: int
+    devices: dict
+    display_name: str
+    xvfb_cmd: tuple[str, ...] = ()
+    displayfd: int = 0
+
+
+def add_desktop_greeter(opts, starting: str, use_display: bool | None) -> None:
+    if not POSIX or starting != "desktop" or use_display or not DESKTOP_GREETER:
+        return
+    # if there are no start commands, auto-add a greeter:
+    commands = []
+    for start_prop in (
+            "start", "start-late",
+            "start-child", "start-child-late",
+            "start-after-connect", "start-child-after-connect",
+            "start-on-connect", "start-child-on-connect",
+            "start-on-disconnect", "start-child-on-disconnect",
+            "start-on-last-client-exit", "start-child-on-last-client-exit",
+    ):
+        commands += list(getattr(opts, start_prop.replace("-", "_")))
+    if not commands:
+        opts.start.append("xpra desktop-greeter")
+
+
+def has_child_arg(opts) -> bool:
+    return any((
+        opts.start_child,
+        opts.start_child_late,
+        opts.start_child_on_connect,
+        opts.start_child_after_connect,
+        opts.start_child_on_last_client_exit,
+    ))
+
+
+def sanitize_dbus_env(dbus: str, mode: str = "seamless") -> None:
+    if not is_virtual_session(mode) or str(dbus).lower() in ("keep", "wait"):
+        return
+    # remove anything pointing to dbus from the current env
+    # (so we only detect a dbus instance started by pam,
     # and override everything else)
     for k in tuple(os.environ.keys()):
         if k.startswith("DBUS_"):
             del os.environ[k]
 
-    use_display = parse_bool("use-display", opts.use_display)
-    starting  = mode == "start"
-    starting_desktop = mode == "start-desktop"
-    upgrading = mode == "upgrade"
-    upgrading_desktop = mode == "upgrade-desktop"
-    shadowing = mode == "shadow"
-    proxying  = mode == "proxy"
 
-    if not proxying and POSIX and not OSX:
-        #we don't support wayland servers,
-        #so make sure GDK will use the X11 backend:
-        from xpra.os_util import saved_env
-        saved_env["GDK_BACKEND"] = "x11"
-        os.environ["GDK_BACKEND"] = "x11"
-
-    has_child_arg = (
-            opts.start_child or
-            opts.start_child_on_connect or
-            opts.start_child_after_connect or
-            opts.start_child_on_last_client_exit
-            )
-    if proxying or upgrading or upgrading_desktop:
-        #when proxying or upgrading, don't exec any plain start commands:
-        opts.start = opts.start_child = []
-    elif opts.exit_with_children:
-        assert has_child_arg, "exit-with-children was specified but start-child* is missing!"
-    elif opts.start_child:
-        warn("Warning: the 'start-child' option is used,")
-        warn(" but 'exit-with-children' is not enabled,")
-        warn(" use 'start' instead")
-
-    if not (shadowing or starting_desktop or upgrading_desktop):
-        opts.rfb_upgrade = 0
-        if opts.bind_rfb:
-            get_util_logger().warn("Warning: bind-rfb sockets cannot be used with '%s' mode" % mode)
-            opts.bind_rfb = []
-
-    if (upgrading or upgrading_desktop or shadowing) and opts.pulseaudio is None:
-        #there should already be one running
-        #so change None ('auto') to False
-        opts.pulseaudio = False
-
-    #get the display name:
-    if shadowing and not extra_args:
-        if WIN32 or OSX:
-            #just a virtual name for the only display available:
+def resolve_server_display_name(opts, extra_args: list[str], desktop_display: str,
+                                shadowing: bool, expanding: bool, runner: bool,
+                                upgrading: bool, proxying: bool, encoder: bool,
+                                use_display: bool | None) -> tuple[str, str]:
+    display_options = ""
+    if (shadowing or expanding or runner or encoder) and not extra_args:
+        if runner:
+            display_name = "runner-%i" % os.getpid()
+        elif encoder:
+            # the encoder does not have a display,
+            # and it may not create a socket in the socket directories (`--bind=none`):
+            display_name = "encoder-%i" % os.getpid()
+        elif WIN32 or OSX:
+            # just a virtual name for the only display available:
             display_name = "Main"
         else:
-            from xpra.scripts.main import guess_X11_display
-            dotxpra = DotXpra(opts.socket_dir, opts.socket_dirs)
-            display_name = guess_X11_display(dotxpra, desktop_display)
-    elif (upgrading or upgrading_desktop) and not extra_args:
-        display_name = guess_xpra_display(opts.socket_dir, opts.socket_dirs)
+            from xpra.scripts.display import guess_display
+            display_name = guess_display(desktop_display, sessions_dir=opts.sessions_dir)
+    elif upgrading and not extra_args:
+        display_name = guess_xpra_display(opts.socket_dirs)
     else:
         if len(extra_args) > 1:
-            error_cb("too many extra arguments (%i): only expected a display number" % len(extra_args))
+            raise InitException(f"too many extra arguments ({len(extra_args)}): only expected a display number")
         if len(extra_args) == 1:
             display_name = extra_args[0]
+            # look for display options:
+            # ie: ":1,DP-2" -> ":1" "DP-2"
+            if display_name and display_name.find(",") > 0:
+                display_name, display_options = display_name.split(",", 1)
             if not shadowing and not upgrading and not use_display:
                 display_name_check(display_name)
         else:
             if proxying:
-                #find a free display number:
-                dotxpra = DotXpra(opts.socket_dir, opts.socket_dirs)
+                # find a free display number:
+                dotxpra = DotXpra(opts.socket_dirs)
                 all_displays = dotxpra.sockets()
-                #ie: [("LIVE", ":100"), ("LIVE", ":200"), ...]
+                # ie: [("LIVE", ":100"), ("LIVE", ":200"), ...]
                 displays = [v[1] for v in all_displays]
-                display_name = None
+                display_name = ""
                 for x in range(1000, 20000):
-                    v = ":%s" % x
+                    v = f":{x}"
                     if v not in displays:
                         display_name = v
                         break
                 if not display_name:
-                    error_cb("you must specify a free virtual display name to use with the proxy server")
+                    raise InitException("you must specify a free virtual display name to use with the proxy server")
             elif use_display:
-                #only use automatic guess for xpra displays and not X11 displays:
-                display_name = guess_xpra_display(opts.socket_dir, opts.socket_dirs)
+                # only use automatic guess for xpra displays and not X11 displays:
+                display_name = guess_xpra_display(opts.socket_dirs)
             else:
-                # We will try to find one automaticaly
-                # Use the temporary magic value 'S' as marker:
-                display_name = 'S' + str(os.getpid())
+                # We will try to find one automatically
+                # Use the temporary magic value "S" as marker:
+                display_name = "S" + str(os.getpid())
+    return display_name, display_options
 
-    if upgrading or upgrading_desktop:
-        assert display_name, "no display found to upgrade"
-        #try to stop the existing server if it exists:
-        dotxpra = DotXpra(opts.socket_dir, opts.socket_dirs)
-        sessions = get_xpra_sessions(dotxpra, ignore_state=(DotXpra.UNKNOWN, DotXpra.DEAD), matching_display=display_name, query=True)
-        session = sessions.get(display_name)
-        if session:
-            from xpra.platform.paths import get_xpra_command
-            cmd = get_xpra_command()+["exit"]
-            socket_path = session.get("socket-path")
-            if socket_path:
-                cmd += ["socket://%s" % socket_path]
-            else:
-                cmd += [display_name]
-            env = os.environ.copy()
-            #don't wait too long:
-            env["XPRA_CONNECT_TIMEOUT"] = "5"
-            from subprocess import Popen  #pylint: disable=import-outside-toplevel
-            try:
-                p = Popen(cmd, env=env)
-                p.wait()
-            except OSError as e:
-                noerr(sys.stderr.write, "Error: failed to 'exit' the server to upgrade\n")
-                noerr(sys.stderr.write, " %s\n" % e)
 
-    if not (shadowing or proxying or upgrading or upgrading_desktop) and \
-    opts.exit_with_children and not has_child_arg:
-        error_cb("--exit-with-children specified without any children to spawn; exiting immediately")
+def choose_vfb_display(display_name: str, uid: int, gid: int) -> str:
+    """
+    The X11 server cannot choose its display number with `-displayfd`
+    when it cannot create its socket in '/tmp/.X11-unix' (ie: WSLg mounts it read-only),
+    so we choose one before the session directory is created:
+    the X11 server's command line refers to the session directory (ie: Xorg's log file),
+    and renaming it while the X11 server is starting would make it fail.
+    """
+    # "S" + pid is the placeholder used until the X11 server has chosen the display:
+    if not (LINUX and display_name.startswith("S")):
+        return display_name
+    from xpra.x11.vfb_util import x11_socket_dir_writable
+    if POSIX and uid and not gid:
+        from xpra.os_util import find_group
+        gid = find_group(uid)
+    if x11_socket_dir_writable(uid, gid):
+        return display_name
+    from xpra.scripts.display import X11_SOCKET_DIR, find_free_x11_display
+    new_display_name = find_free_x11_display()
+    from xpra.log import Logger
+    Logger("server", "x11").info(f"{X11_SOCKET_DIR!r} is not writable, using display {new_display_name}")
+    return new_display_name
 
-    atexit.register(run_cleanups)
 
+def request_upgrade_display(display_name: str, session: dict) -> bool:
+    if not session:
+        return False
+    socket_path = session.get("socket-path")
+    uri = f"socket://{socket_path}" if socket_path else display_name
+    if request_exit(uri):
+        # the server has terminated as we had requested,
+        # but it may need a second to disconnect the clients
+        # and then close the sockets cleanly
+        # (so we can re-create them safely)
+        import time
+        time.sleep(1)
+        return True
+    warn(f"server for {display_name} is not exiting")
+    return False
+
+
+def set_vfb_startup_state(app, state: VFBStartResult) -> None:
+    display = app.get_subsystem("display")
+    if not display:
+        return
+    if hasattr(display, "set_vfb_startup_state"):
+        display.set_vfb_startup_state(state)
+
+
+def publish_displayfd(app, state: VFBStartResult) -> None:
+    # only once the server is ready to accept connections,
+    # so that the pipe closing without any data means that the server failed to start:
+    display = app.get_subsystem("display")
+    if display and hasattr(display, "publish_displayfd"):
+        display.publish_displayfd(state.display_name, state.displayfd)
+
+
+def init_virtual_devices(app, devices: dict) -> None:
+    # called even without any `devices`, so that the pointer subsystem can log what it uses instead:
+    pointer = app.get_subsystem("pointer")
+    if pointer and hasattr(pointer, "init_virtual_devices"):
+        pointer.init_virtual_devices(devices)
+
+
+def do_run_server(script_file: str, cmdline: list[str], opts,
+                  extra_args: list[str], full_mode: str, defaults) -> ExitValue:
+    if opts.encoding == "help" or "help" in opts.encodings:
+        return show_encoding_help(opts)
+
+    mode_parts = full_mode.split(",", 1)
+    mode = MODE_ALIAS.get(mode_parts[0], mode_parts[0])
+    if mode not in (
+        "seamless", "desktop", "monitor", "expand", "shadow", "shadow-screen", "shadow-device",
+        "upgrade", "upgrade-seamless", "upgrade-desktop", "upgrade-monitor",
+        "proxy",
+        "encoder",
+        "runner"
+    ):
+        raise ValueError(f"unsupported server mode {mode}")
+    mode_parts = full_mode.split(",", 1)
+    mode = MODE_ALIAS.get(mode_parts[0], mode_parts[0])
+    opts.mode = mode
+    mode_attrs: dict[str, str] = {}
+    if len(mode_parts) > 1:
+        mode_attrs = parse_str_dict(mode_parts[1])
+    if mode_attrs.get("backend", opts.backend).lower() == "help":
+        return show_backend_help(mode)
+    starting = mode if mode in ("seamless", "desktop", "monitor") else ""
+    expanding = mode == "expand"
+    upgrading = mode.startswith("upgrade")
+    if upgrading and POSIX and getuid() == 0 and (int(opts.uid) != 0 or int(opts.gid) != 0):
+        # the saved session config belongs to the user, who can edit it,
+        # and some of its options would then be used with root privileges, ie: `log-dir`:
+        raise InitExit(ExitCode.UNSUPPORTED,
+                       "upgrading a session as root with `--uid` or `--gid` is not supported,"
+                       " run the upgrade as the session user instead")
+    shadowing = mode.startswith("shadow")
+    proxying = mode == "proxy"
+    encoder = mode == "encoder"
+    runner = mode == "runner"
+    use_display = shadowing or expanding or parse_bool_or("use-display", opts.use_display)
+
+    # the runner does not have a display, the commands it starts use the one from its environment:
+    runner_display = os.environ.get("DISPLAY", "") if runner else ""
+    desktop_display = nox()
+    try:
+        cwd = os.getcwd()
+    except OSError:
+        cwd = os.path.expanduser("~")
+        warn(f"current working directory does not exist, using {cwd!r}")
     # Generate the script text now, because os.getcwd() will
     # change if/when we daemonize:
-    from xpra.server.server_util import (
-        xpra_runner_shell_script,
-        write_runner_shell_scripts,
-        find_log_dir,
-        create_input_devices,
-        source_env,
-        )
-    script = None
-    if POSIX and getuid()!=0:
-        script = xpra_runner_shell_script(xpra_file, cwd, opts.socket_dir)
+    from xpra.server.runner_script import xpra_env_shell_script
+    save_env = os.environ.copy()
+    save_env.update(parse_env(opts.env))
+    env_script = xpra_env_shell_script(opts.socket_dirs, save_env)
 
-    uid = int(opts.uid)
-    gid = int(opts.gid)
-    username = get_username_for_uid(uid)
-    home = get_home_for_uid(uid)
-    ROOT = POSIX and getuid()==0
+    sanitize_dbus_env(opts.dbus, mode)
+    if (upgrading or shadowing) and opts.pulseaudio is None:
+        # there should already be one running
+        # so change None ('auto') to False
+        opts.pulseaudio = False
+    if opts.password_file:
+        opts.password_file = tuple(os.path.abspath(x) for x in opts.password_file)
 
-    protected_fds = []
+    # resolve `forward_xdg_open` to a boolean:
+    if opts.forward_xdg_open is None:
+        opts.forward_xdg_open = mode == "seamless"
+
+    if not proxying and not shadowing and POSIX and not OSX:
+        if opts.backend.lower() not in SERVER_BACKENDS:
+            raise InitExit(ExitCode.UNSUPPORTED,
+                           f"{mode!r} does not support the {opts.backend!r} backend, only %s" % csv(SERVER_BACKENDS))
+        if opts.backend.lower() in ("auto", "gtk"):
+            os.environ["GDK_BACKEND"] = "x11"
+
+    if proxying or upgrading:
+        # when proxying or upgrading, don't exec any plain start commands:
+        opts.start = opts.start_child = opts.start_late = opts.start_child_late = ()
+    elif opts.exit_with_children:
+        if not has_child_arg(opts):
+            msg = "exit-with-children was specified but start-child* is missing!"
+            warn(msg)
+            warn(" command line is: %r" % shlex.join(cmdline))
+            raise InitException(msg)
+    elif opts.start_child:
+        warn("Warning: the 'start-child' option is used,")
+        warn(" but 'exit-with-children' is not enabled,")
+        warn(" you should just use 'start' instead")
+
+    # get the display name:
+    display_name, display_options = resolve_server_display_name(opts, extra_args, desktop_display,
+                                                                shadowing, expanding, runner, upgrading,
+                                                                proxying, encoder, use_display)
+
+    if upgrading:
+        if not display_name:
+            noerr(sys.stderr.write, "no display found to upgrade\n")
+            return ExitCode.NO_DISPLAY
+        if POSIX and not OSX and get_saved_env_var("DISPLAY", "") == display_name:
+            warn("Warning: upgrading from an environment connected to the same display")
+        # try to stop the existing server if it exists:
+        dotxpra = DotXpra(opts.socket_dirs)
+        sessions = get_xpra_sessions(dotxpra, ignore_state=(SocketState.UNKNOWN, SocketState.DEAD),
+                                     matching_display=display_name, query=True)
+        session = sessions.get(display_name, {})
+        use_display = request_upgrade_display(display_name, session) or use_display
+
     protected_env = {}
-    stdout = sys.stdout
-    stderr = sys.stderr
+    if runner_display:
+        protected_env["DISPLAY"] = runner_display
+
+    if str_to_bool(opts.dbus) and is_virtual_session(mode):
+        start_dbus()
+        os.environ["DBUS_SYSTEM_BUS_ADDRESS"] = f"unix:path={SYSTEM_DBUS_SOCKET}"
+        protected_env["DBUS_SYSTEM_BUS_ADDRESS"] = f"unix:path={SYSTEM_DBUS_SOCKET}"
+
+    if str_to_bool(opts.printing) and not opts.readonly:
+        start_cupsd()
+
     # Daemonize:
     if POSIX and opts.daemon:
-        #daemonize will chdir to "/", so try to use an absolute path:
-        if opts.password_file:
-            opts.password_file = tuple(os.path.abspath(x) for x in opts.password_file)
-        from xpra.server.server_util import daemonize
+        from xpra.util.daemon import daemonize
         daemonize()
 
-    displayfd = 0
-    if POSIX and opts.displayfd:
-        try:
-            displayfd = int(opts.displayfd)
-            if displayfd>0:
-                protected_fds.append(displayfd)
-        except ValueError as e:
-            stderr.write("Error: invalid displayfd '%s':\n" % opts.displayfd)
-            stderr.write(" %s\n" % e)
-            del e
-
-    clobber = int(upgrading or upgrading_desktop)*CLOBBER_UPGRADE | int(use_display or 0)*CLOBBER_USE_DISPLAY
-    start_vfb = not (shadowing or proxying or clobber)
-    xauth_data = None
+    clobber = int(upgrading) * CLOBBER_UPGRADE | int(use_display or 0) * CLOBBER_USE_DISPLAY
+    start_vfb: bool = (
+        not (shadowing or proxying or clobber or expanding or encoder or runner)
+        and opts.xvfb.lower() not in FALSE_OPTIONS and opts.backend != "wayland"
+    )
     if start_vfb:
-        xauth_data = get_hex_uuid()
+        display_name = choose_vfb_display(display_name, int(opts.uid), int(opts.gid))
+    xauth_data: str = get_hex_uuid() if start_vfb else ""
+    if start_vfb and opts.sync_xvfb is None and any(x in opts.xvfb for x in ("Xephyr", "Xnest")):
+        # automatically enable sync-xvfb for Xephyr and Xnest:
+        opts.sync_xvfb = 50
 
-    # if pam is present, try to create a new session:
-    pam = None
-    PAM_OPEN = POSIX and envbool("XPRA_PAM_OPEN", ROOT and uid!=0)
-    if PAM_OPEN:
-        try:
-            from xpra.server.pam import pam_session #@UnresolvedImport
-        except ImportError as e:
-            stderr.write("Error: failed to import pam module\n")
-            stderr.write(" %s" % e)
-            del e
-            PAM_OPEN = False
-    if PAM_OPEN:
-        fdc = FDChangeCaptureContext()
-        with fdc:
-            pam = pam_session(username)
-            env = {
-                   #"XDG_SEAT"               : "seat1",
-                   #"XDG_VTNR"               : "0",
-                   "XDG_SESSION_TYPE"       : "x11",
-                   #"XDG_SESSION_CLASS"      : "user",
-                   "XDG_SESSION_DESKTOP"    : "xpra",
-                   }
-            #maybe we should just bail out instead?
-            if pam.start():
-                pam.set_env(env)
-                items = {}
-                if display_name.startswith(":"):
-                    items["XDISPLAY"] = display_name
-                if xauth_data:
-                    items["XAUTHDATA"] = xauth_data
-                pam.set_items(items)
-                if pam.open():
-                    #we can't close it, because we're not going to be root any more,
-                    #but since we're the process leader for the session,
-                    #terminating will also close the session
-                    #add_cleanup(pam.close)
-                    protected_env = pam.get_envlist()
-                    os.environ.update(protected_env)
-        #closing the pam fd causes the session to be closed,
-        #and we don't want that!
-        protected_fds += fdc.get_new_fds()
-
-    #get XDG_RUNTIME_DIR from env options,
-    #which may not be have updated os.environ yet when running as root with "--uid="
-    xrd = os.path.abspath(parse_env(opts.env).get("XDG_RUNTIME_DIR", ""))
-    if ROOT and (uid>0 or gid>0):
-        #we're going to chown the directory if we create it,
-        #ensure this cannot be abused, only use "safe" paths:
-        if not any(x for x in ("/run/user/%i" % uid, "/tmp", "/var/tmp") if xrd.startswith(x)):
-            xrd = ""
-        #these paths could cause problems if we were to create and chown them:
-        if xrd.startswith("/tmp/.X11-unix") or xrd.startswith("/tmp/.XIM-unix"):
-            xrd = ""
-    if not xrd:
-        xrd = os.environ.get("XDG_RUNTIME_DIR")
-    xrd = create_runtime_dir(xrd, uid, gid)
-    if xrd:
-        #this may override the value we get from pam
-        #with the value supplied by the user:
-        protected_env["XDG_RUNTIME_DIR"] = xrd
-
-    if script:
-        # Write out a shell-script so that we can start our proxy in a clean
-        # environment:
-        write_runner_shell_scripts(script)
-
-    extra_expand = {"TIMESTAMP" : datetime.datetime.now().strftime("%Y%m%d-%H%M%S")}
-    log_to_file = opts.daemon or os.environ.get("XPRA_LOG_TO_FILE", "")=="1"
-    if start_vfb or log_to_file:
-        #we will probably need a log dir
-        #either for the vfb, or for our own log file
-        log_dir = opts.log_dir or ""
-        if not log_dir or log_dir.lower()=="auto":
-            log_dir = find_log_dir(username, uid=uid, gid=gid)
-            if not log_dir:
-                raise InitException("cannot find or create a logging directory")
-        #expose the log-dir as "XPRA_LOG_DIR",
-        #this is used by Xdummy for the Xorg log file
-        if "XPRA_LOG_DIR" not in os.environ:
-            os.environ["XPRA_LOG_DIR"] = log_dir
-
-    if log_to_file:
-        from xpra.server.server_util import select_log_file, open_log_file, redirect_std_to_log
-        log_filename0 = osexpand(select_log_file(log_dir, opts.log_file, display_name),
-                                 username, uid, gid, extra_expand)
-        if os.path.exists(log_filename0) and not display_name.startswith("S"):
-            #don't overwrite the log file just yet,
-            #as we may still fail to start
-            log_filename0 += ".new"
-        logfd = open_log_file(log_filename0)
-        if POSIX and ROOT and (uid>0 or gid>0):
-            try:
-                os.fchown(logfd, uid, gid)
-            except OSError as e:
-                noerr(stderr.write, "failed to chown the log file '%s'\n" % log_filename0)
-                noerr(stderr.flush)
-        stdout, stderr = redirect_std_to_log(logfd, *protected_fds)
-        noerr(stderr.write, "Entering daemon mode; "
-                     + "any further errors will be reported to:\n"
-                     + ("  %s\n" % log_filename0))
-        noerr(stderr.flush)
-        os.environ["XPRA_SERVER_LOG"] = log_filename0
-    else:
-        #server log does not exist:
-        os.environ.pop("XPRA_SERVER_LOG", None)
-
-    #warn early about this:
-    if (starting or starting_desktop) and desktop_display and opts.notifications and not opts.dbus_launch:
+    # warn early about this:
+    if starting in ("seamless", "desktop", "monitor") and desktop_display and opts.notifications and not opts.dbus_launch:
         print_DE_warnings()
+    add_desktop_greeter(opts, starting, use_display)
+    # make sure we don't start ibus in these modes:
+    if POSIX and not OSX and (upgrading or shadowing):
+        opts.input_method = "keep"
 
-    if start_vfb and opts.xvfb.find("Xephyr")>=0 and opts.sync_xvfb<=0:
-        warn("Warning: using Xephyr as vfb")
-        warn(" you should also enable the sync-xvfb option")
-        warn(" to keep the Xephyr window updated")
-
-    progress(10, "creating sockets")
-    from xpra.net.socket_util import get_network_logger, setup_local_sockets, create_sockets
-    sockets = create_sockets(opts, error_cb)
-
-    sanitize_env()
-    os.environ.update(source_env(opts.source))
-    if POSIX:
-        if xrd:
-            os.environ["XDG_RUNTIME_DIR"] = xrd
-        if not OSX:
-            os.environ["XDG_SESSION_TYPE"] = "x11"
-        if not starting_desktop:
-            os.environ["XDG_CURRENT_DESKTOP"] = opts.wm_name
-        configure_imsettings_env(opts.input_method)
-    if display_name[0] != 'S':
-        os.environ["DISPLAY"] = display_name
-        if POSIX:
-            os.environ["CKCON_X11_DISPLAY"] = display_name
-    elif not start_vfb or opts.xvfb.find("Xephyr")<0:
-        os.environ.pop("DISPLAY", None)
-    os.environ.update(protected_env)
     from xpra.log import Logger
     log = Logger("server")
-    log("env=%s", os.environ)
 
-    UINPUT_UUID_LEN = 12
-    UINPUT_UUID_MIN_LEN = 12
-    UINPUT_UUID_MAX_LEN = 32
-    # Start the Xvfb server first to get the display_name if needed
-    odisplay_name = display_name
-    xvfb = None
-    xvfb_pid = None
-    uinput_uuid = None
-    xauthority = None
-    if start_vfb or clobber:
-        #XAUTHORITY
-        from xpra.x11.vfb_util import (
-            start_Xvfb, check_xvfb_process, parse_resolution,
-            get_xauthority_path,
-            xauth_add,
-            )
-        xauthority = get_xauthority_path(display_name, username, uid, gid)
-        os.environ["XAUTHORITY"] = xauthority
-        if not os.path.exists(xauthority):
-            log("creating XAUTHORITY file '%s'", xauthority)
-            try:
-                with open(xauthority, "a") as f:
-                    if getuid()==0 and (uid!=0 or gid!=0):
-                        os.fchown(f.fileno(), uid, gid)
-            except Exception as e:
-                #trying to continue anyway!
-                log.error("Error trying to create XAUTHORITY file %s:", xauthority)
-                log.error(" %s", e)
-        else:
-            log("found existing XAUTHORITY file '%s'", xauthority)
-        #resolve use-display='auto':
-        if use_display is None or upgrading or upgrading_desktop:
-            #figure out if we have to start the vfb or not:
-            if not display_name:
-                if upgrading or upgrading_desktop:
-                    error_cb("no displays found to upgrade")
-                use_display = False
-            else:
-                progress(20, "connecting to the display")
-                display_no = int(display_name[1:])
-                stat = stat_X11_display(display_no)
-                log("stat_X11_display(%i)=%s", display_no, stat)
-                if not stat:
-                    if upgrading or upgrading_desktop:
-                        error_cb("cannot access display '%s'" % (display_name,))
-                    #no X11 socket to connect to, so we have to start one:
-                    start_vfb = True
-                elif verify_display(None, display_name, log_errors=False, timeout=1)==0:
-                    #accessed OK:
-                    start_vfb = False
-                    #we have already loaded gtk in 'verify_display':
-                    bypass_no_gtk()
-                else:
-                    #verify failed but we can stat the X11 server socket...
-                    #perhaps we need to re-add an xauth entry
-                    if not xauth_data:
-                        xauth_data = get_hex_uuid()
-                        if pam:
-                            pam.set_items({"XAUTHDATA" : xauth_data})
-                    xauth_add(xauthority, display_name, xauth_data, uid, gid)
-                    if verify_display(None, display_name, log_errors=False, timeout=1)!=0:
-                        warn("display %s is not accessible" % (display_name,))
-                    else:
-                        #now OK!
-                        start_vfb = False
-    if start_vfb:
-        progress(20, "starting a virtual display")
-        assert not proxying and xauth_data
-        pixel_depth = validate_pixel_depth(opts.pixel_depth, starting_desktop)
-        from xpra.server.server_util import has_uinput
-        uinput_uuid = None
-        if has_uinput() and opts.input_devices.lower() in ("uinput", "auto") and not shadowing:
-            uinput_uuid = get_rand_chars(UINPUT_UUID_LEN)
-        vfb_geom = ""
-        try:
-            vfb_geom = parse_resolution(opts.resize_display)
-        except Exception:
-            pass
+    # the `upgrade` modes use the same features and server classes as the mode they upgrade to:
+    server_mode = mode.removeprefix("upgrade-")
+    if server_mode == "upgrade":
+        # unspecified upgrade mode: use the mode of the session we're upgrading
+        # (the full session configuration is only re-loaded later, see `apply_config`)
+        from xpra.server.subsystem.sessionfiles import load_session_mode
+        saved_mode = load_session_mode(opts.sessions_dir, display_name, opts.uid)
+        server_mode = saved_mode if saved_mode in ("seamless", "desktop", "monitor") else "seamless"
+        log(f"upgrading {display_name!r}: {saved_mode=}, {server_mode=}")
 
-        xvfb, display_name, cleanups = start_Xvfb(opts.xvfb, vfb_geom, pixel_depth, display_name, cwd,
-                                                  uid, gid, username, uinput_uuid)
-        for f in cleanups:
-            add_cleanup(f)
-        xauth_add(xauthority, display_name, xauth_data, uid, gid)
-        xvfb_pid = xvfb.pid
-        #always update as we may now have the "real" display name:
-        os.environ["DISPLAY"] = display_name
-        os.environ["CKCON_X11_DISPLAY"] = display_name
-        os.environ.update(protected_env)
-        if display_name!=odisplay_name and pam:
-            pam.set_items({"XDISPLAY" : display_name})
-
-    def check_xvfb(timeout=0):
-        if xvfb is None:
-            return True
-        return check_xvfb_process(xvfb, timeout=timeout, command=opts.xvfb)
-
-    if POSIX and not OSX and displayfd>0:
-        from xpra.platform.displayfd import write_displayfd
-        try:
-            display_no = display_name[1:]
-            #ensure it is a string containing the number:
-            display_no = str(int(display_no))
-            log("writing display_no='%s' to displayfd=%i", display_no, displayfd)
-            assert write_displayfd(displayfd, display_no), "timeout"
-        except Exception as e:
-            log.error("write_displayfd failed", exc_info=True)
-            log.error("Error: failed to write '%s' to fd=%s", display_name, displayfd)
-            log.error(" %s", str(e) or type(e))
-            del e
-
-    if not check_xvfb(1):
-        noerr(stderr.write, "vfb failed to start, exiting\n")
-        return EXIT_VFB_ERROR
-
-    if WIN32 and os.environ.get("XPRA_LOG_FILENAME"):
-        os.environ["XPRA_SERVER_LOG"] = os.environ["XPRA_LOG_FILENAME"]
-    if opts.daemon:
-        log_filename1 = osexpand(select_log_file(log_dir, opts.log_file, display_name),
-                                 username, uid, gid, extra_expand)
-        if log_filename0 != log_filename1:
-            # we now have the correct log filename, so use it:
-            try:
-                os.rename(log_filename0, log_filename1)
-            except (OSError, IOError):
-                pass
-            else:
-                os.environ["XPRA_SERVER_LOG"] = log_filename1
-            if odisplay_name!=display_name:
-                #this may be used by scripts, let's try not to change it:
-                noerr(stderr.write, "Actual display used: %s\n" % display_name)
-            noerr(stderr.write, "Actual log file name is now: %s\n" % log_filename1)
-            noerr(stderr.flush)
-        noerr(stdout.close)
-        noerr(stderr.close)
-    #we should not be using stdout or stderr from this point:
-    del stdout
-    del stderr
-
-    if not check_xvfb():
-        noerr(stderr.write, "vfb failed to start, exiting\n")
-        return EXIT_VFB_ERROR
-
-    #create devices for vfb if needed:
-    devices = {}
-    if not start_vfb and not proxying and not shadowing and envbool("XPRA_UINPUT", True):
-        #try to find the existing uinput uuid:
-        #use a subprocess to avoid polluting our current process
-        #with X11 connections before we get a chance to change uid
-        prop = "_XPRA_UINPUT_ID"
-        cmd = ["xprop", "-display", display_name, "-root", prop]
-        log("looking for '%s' on display '%s' with XAUTHORITY='%s'", prop, display_name, os.environ.get("XAUTHORITY"))
-        try:
-            code, out, err = get_status_output(cmd)
-        except Exception as e:
-            log("failed to get existing uinput id: %s", e)
-            del e
-        else:
-            log("Popen(%s)=%s", cmd, (code, out, err))
-            if code==0 and out.find("=")>0:
-                uinput_uuid = out.split("=", 1)[1]
-                log("raw uinput uuid=%s", uinput_uuid)
-                uinput_uuid = strtobytes(uinput_uuid.strip('\n\r"\\ '))
-                if uinput_uuid:
-                    if len(uinput_uuid)>UINPUT_UUID_MAX_LEN or len(uinput_uuid)<UINPUT_UUID_MIN_LEN:
-                        log.warn("Warning: ignoring invalid uinput id:")
-                        log.warn(" '%s'", uinput_uuid)
-                        uinput_uuid = None
-                    else:
-                        log.info("retrieved existing uinput id: %s", bytestostr(uinput_uuid))
-    if uinput_uuid:
-        devices = create_input_devices(uinput_uuid, uid)
-
-    if ROOT and (uid!=0 or gid!=0):
-        log("root: switching to uid=%i, gid=%i", uid, gid)
-        setuidgid(uid, gid)
-        os.environ.update({
-            "HOME"      : home,
-            "USER"      : username,
-            "LOGNAME"   : username,
-            })
-        shell = get_shell_for_uid(uid)
-        if shell:
-            os.environ["SHELL"] = shell
-        #now we've changed uid, it is safe to honour all the env updates:
-        configure_env(opts.env)
-        os.environ.update(protected_env)
-
-    if opts.chdir:
-        log("chdir(%s)", opts.chdir)
-        os.chdir(opts.chdir)
-
-    dbus_pid, dbus_env = 0, {}
-    if not shadowing and POSIX and not OSX:
-        dbuslog = Logger("dbus")
-        if not start_vfb:
-            #try to retrieve it:
-            from xpra.scripts.main import exec_wminfo
-            wminfo = exec_wminfo(display_name)
-            try:
-                dbus_pid = int(wminfo.get("dbus-pid", 0))
-            except ValueError:
-                pass
-            dbus_address = wminfo.get("dbus-address")
-            if dbus_pid and os.path.exists("/proc") and not os.path.exists("/proc/%s" % dbus_pid):
-                dbuslog("dbus pid %s is no longer valid")
-                dbus_pid = 0
-            if dbus_pid and dbus_address:
-                dbus_env["DBUS_SESSION_BUS_PID"] = str(dbus_pid)
-                dbus_env["DBUS_SESSION_BUS_ADDRESS"] = dbus_address
-                dbus_window = wminfo.get("dbus-window")
-                if dbus_window:
-                    dbus_env["DBUS_SESSION_BUS_WINDOW_ID"] = dbus_window
-                dbuslog("retrieved dbus environment: %s", dbus_env)
-        if not dbus_env:
-            no_gtk()
-            assert starting or starting_desktop or proxying
-            try:
-                from xpra.server.dbus.dbus_start import start_dbus
-            except ImportError as e:
-                dbuslog("dbus components are not installed: %s", e)
-            else:
-                dbus_pid, dbus_env = start_dbus(opts.dbus_launch)
-                if dbus_env:
-                    dbuslog("started new dbus instance: %s", dbus_env)
-                    os.environ.update(dbus_env)
-
-    if not proxying:
-        if POSIX and not OSX:
-            no_gtk()
-            if starting or starting_desktop or shadowing:
-                r = verify_display(xvfb, display_name, shadowing)
-                if r:
-                    return r
-        #on win32, this ensures that we get the correct screen size to shadow:
-        from xpra.platform.gui import init as gui_init
-        log("gui_init()")
-        gui_init()
-
-    def init_local_sockets():
-        progress(60, "initializing local sockets")
-        #setup unix domain socket:
-        netlog = get_network_logger()
-        local_sockets = setup_local_sockets(opts.bind,
-                                            opts.socket_dir, opts.socket_dirs,
-                                            display_name, clobber,
-                                            opts.mmap_group, opts.socket_permissions,
-                                            username, uid, gid)
-        netlog("setting up local sockets: %s", local_sockets)
-        sockets.update(local_sockets)
-        if POSIX and (starting or upgrading or starting_desktop or upgrading_desktop):
-            #all unix domain sockets:
-            ud_paths = [sockpath for stype, _, sockpath, _ in local_sockets if stype=="unix-domain"]
-            if ud_paths:
-                #choose one so our xdg-open override script can use to talk back to us:
-                if opts.forward_xdg_open:
-                    for x in ("/usr/libexec/xpra", "/usr/lib/xpra"):
-                        xdg_override = os.path.join(x, "xdg-open")
-                        if os.path.exists(xdg_override):
-                            os.environ["PATH"] = x+os.pathsep+os.environ.get("PATH", "")
-                            os.environ["XPRA_SERVER_SOCKET"] = ud_paths[0]
-                            break
-            else:
-                log.warn("Warning: no local server sockets,")
-                if opts.forward_xdg_open:
-                    log.warn(" forward-xdg-open cannot be enabled")
-                log.warn(" non-embedded ssh connections will not be available")
-
-    set_server_features(opts)
-
-    if not proxying and POSIX and not OSX:
-        if not check_xvfb():
-            return  1
-        from xpra.x11.gtk_x11.gdk_display_source import init_gdk_display_source
-        if os.environ.get("NO_AT_BRIDGE") is None:
-            os.environ["NO_AT_BRIDGE"] = "1"
-        init_gdk_display_source()
-        #(now we can access the X11 server)
-        if uinput_uuid:
-            save_uinput_id(uinput_uuid)
-
-    progress(40, "initializing server")
-    if shadowing:
-        app = make_shadow_server()
-    elif proxying:
-        app = make_proxy_server()
-    else:
-        if starting or upgrading:
-            app = make_server(clobber)
-        else:
-            assert starting_desktop or upgrading_desktop
-            app = make_desktop_server()
-        app.init_virtual_devices(devices)
+    from xpra.server.features import set_server_features
+    set_server_features(opts, server_mode)
 
     try:
-        app.exec_cwd = opts.chdir or cwd
-        app.display_name = display_name
-        app.init(opts)
-        if not app.validate():
-            return 1
-        init_local_sockets()
-        app.init_sockets(sockets)
-        app.init_dbus(dbus_pid, dbus_env)
-        if not shadowing and not proxying:
-            app.init_display_pid(xvfb_pid)
-            app.save_pid()
-        app.original_desktop_display = desktop_display
-        del opts
-        if not app.server_ready():
-            return 1
-        progress(80, "finalizing")
-        app.server_init()
-        app.setup()
-        app.init_when_ready(_when_ready)
-    except InitException as e:
-        log.error("xpra server initialization error:")
-        log.error(" %s", e)
+        app = make_server_app(mode_attrs, opts, clobber, server_mode, display_name)
+    except ImportError as e:
+        log("failed to make server class", exc_info=True)
+        log.error("Error: the server cannot be started,")
+        log.error(" some critical component is missing:")
+        log.estr(e)
+        return ExitCode.COMPONENT_MISSING
+
+    # do this early - because we want to prepare the runtime environment early,
+    # but only change uid (and source the session scripts) once the parts of the display setup
+    # which need root privileges are done, see `process.setup()` below:
+    process = app.get_subsystem("process")
+    assert process
+    process.init(opts)
+    process.prepare_environment(display_name, xauth_data, start_vfb, shadowing, starting, protected_env)
+    pam = process.pam
+    protected_env = process.protected_env
+
+    session_files = app.get_subsystem("session-files")
+    assert session_files
+    session_files.init(opts)
+    # For shadow-device the display_name is the device specifier (e.g. "vdd:0").
+    # Colons are invalid in Windows paths so sanitize before using as a dir name.
+    session_display_name = display_name.replace(":", "_") if mode == "shadow-device" else display_name
+    # when started as root with `--uid`, the session directory belongs to the user:
+    # don't follow anything they may have planted there with root privileges
+    from xpra.util.daemon import user_context, user_file_context
+    with user_context(process.uid, process.gid):
+        session_files.setup_session_dir(mode, opts.sessions_dir, session_display_name)
+    if upgrading:
+        # if we had saved the start / start-desktop config, reload it:
+        with user_context(process.uid, process.gid):
+            session_files.apply_config(opts, cmdline)
+        opts.mode = mode = opts.mode.removeprefix("upgrade-").removeprefix("start-")
+        if mode == "upgrade":
+            # no mode found in the saved config:
+            opts.mode = mode = server_mode
+
+    if splash := app.get_subsystem("splash"):
+        splash.init(opts)
+        splash.setup_splash(display_name)
+
+    def progress(pct: int, msg: str) -> None:
+        if splash := app.get_subsystem("splash"):
+            splash.progress(pct, msg)
+
+    progress(30, "initializing server")
+
+    with user_context(process.uid, process.gid):
+        session_files.write_config(opts)
+        session_files.write_session_file("cmdline", "\n".join(cmdline) + "\n")
+        session_files.write_session_file("server.env", env_script)
+
+    log_to_file = opts.daemon or envbool("XPRA_LOG_TO_FILE")
+    if daemon := app.get_subsystem("daemon"):
+        # The daemon subsystem normally gets initialized by app.init(), but we
+        # need its opts.daemon state before VFB display-name callbacks fire.
+        daemon.init(opts)
+        extra_expand = {"TIMESTAMP": datetime.datetime.now().strftime("%Y%m%d-%H%M%S")}
+        daemon.setup_log(start_vfb, log_to_file, display_name, extra_expand)
+        daemon.write_pid()
+    else:
+        from xpra.server.subsystem.daemon import DaemonServer
+        DaemonServer.get_server_log_dir(start_vfb, log_to_file, opts.log_dir or "")
+        from xpra.util.pid import write_pidfile
+        pidfile = os.path.normpath(osexpand(opts.pidfile))
+        with user_file_context(pidfile, process.uid, process.gid):
+            write_pidfile(pidfile)
+    log("env=%s", os.environ)
+
+    progress(30, "creating network sockets")
+    app.network.parse_socket_options(opts, cwd)
+    app.network.init_sockets(retry=10 * int(upgrading))
+
+    if opts.backend == "wayland":
+        from xpra.wayland.server.subsystem.manager import WaylandManager
+        wm = app.add_subsystem(WaylandManager)
+        wm.init(opts)
+        wm.connect("display-name", session_files.display_name_changed)
+        # the wayland compositor creates its display socket inside the user's
+        # XDG_RUNTIME_DIR, so drop privileges first: nothing in the wayland vfb
+        # setup needs root, and process.prepare_environment() has already prepared the directory:
+        process.setup()
+        # setup_display() binds the wayland socket and emits "display-name"
+        # (renaming the session dir), but does NOT start the backend yet -
+        # the backend is started in WaylandManager.setup(), after
+        # init_subsystems() has connected the display/window subsystems:
+        vfb_result = wm.setup_display(progress)
+    elif (OSX or WIN32) and opts.backend != "x11":
+        # source the session environment before the subsystems are initialized:
+        process.setup()
+        vfb_result = VFBStartResult(None, 0, {}, "Main", (), 0)
+    else:
+        from xpra.server.subsystem.xvfb import XvfbManager
+        xvfb = app.add_subsystem(XvfbManager)
+        xvfb.init(opts)
+        xvfb.connect("display-name", session_files.display_name_changed)
+        # the xauthority file, the display probing and the uinput devices may need root:
+        xvfb.prepare_vfb(display_name, start_vfb, xauth_data,
+                         pam, shadowing, proxying, encoder, runner,
+                         clobber, use_display, upgrading,
+                         progress)
+        use_display = xvfb.use_display
+        # Change uid as early as possible, and source the session environment,
+        # so that the vfb runs with it:
+        process.setup()
+        vfb_result = xvfb.setup_vfb(display_name, protected_env, pam, shadowing, proxying, encoder, runner, starting,
+                                    progress)
+    # setuid makes a process dumpable again, so harden only after privileges
+    # have reached their final state and before accepting client traffic.
+    if HARDENING:
+        from xpra.platform.security import harden_process
+        try:
+            harden_process()
+        except OSError as e:
+            raise InitException(f"failed to harden the server process: {e}") from None
+    display_name = vfb_result.display_name
+    app.init_subsystems()
+
+    def server_not_started(msg="server not started") -> None:
+        progress(100, msg)
+        # check the initial 'mode' value instead of "upgrading" or "upgrading_desktop"
+        # as we may have switched to "starting=True"
+        # if the existing server has exited as we requested
+        if mode.startswith("upgrade") or use_display:
+            # something abnormal occurred,
+            # don't kill the vfb on exit:
+            from xpra.server import ServerExitMode
+            app._exit_mode = ServerExitMode.EXIT
         app.cleanup()
-        return 1
+
+    try:
+        set_vfb_startup_state(app, vfb_result)
+        app.display_options = display_options
+        app.original_desktop_display = desktop_display
+        app.init(opts)
+        progress(60, "creating local sockets")
+        app.network.init_local_sockets(opts, display_name, clobber, cwd)
+        progress(90, "finalizing")
+        app.setup()
+        init_virtual_devices(app, vfb_result.devices)
+        publish_displayfd(app, vfb_result)
+    except InitInfo as e:
+        for m in str(e).split("\n"):
+            log.info("%s", m)
+        server_not_started(str(e))
+        return ExitCode.OK
+    except InitExit as e:
+        log_fn = log.error if int(e.status) else log.info
+        for m in str(e).split("\n"):
+            log_fn("%s", m)
+        server_not_started(str(e))
+        return e.status
+    except InitException as e:
+        log("%s failed to start", app, exc_info=True)
+        log.error("xpra server initialization error:")
+        for m in str(e).split("\n"):
+            log.error(" %s", m)
+        server_not_started(str(e))
+        return ExitCode.FAILURE
     except Exception as e:
         log.error("Error: cannot start the %s server", app.session_type, exc_info=True)
         log.error(str(e))
         log.info("")
-        if upgrading or upgrading_desktop:
-            #something abnormal occurred,
-            #don't kill the vfb on exit:
-            from xpra.server import EXITING_CODE
-            app._upgrading = EXITING_CODE
-        app.cleanup()
-        return 1
+        server_not_started(str(e))
+        return ExitCode.FAILURE
 
-    try:
-        progress(100, "running")
-        log("running %s", app.run)
-        r = app.run()
-        log("%s()=%s", app.run, r)
-    except KeyboardInterrupt:
-        log.info("stopping on KeyboardInterrupt")
-        app.cleanup()
-        return EXIT_OK
-    except Exception:
-        log.error("server error", exc_info=True)
-        app.cleanup()
-        return -128
-    else:
-        if r>0:
-            r = 0
-    return r
+    ##############
+    if opts.attach is True:
+        attach_client(opts, defaults)
+
+    progress(100, "running")
+    log("%s()", app.run)
+    r = app.run()
+    log("%s()=%s", app.run, r)
+    return r or 0
+
+
+def attach_client(options, defaults) -> None:
+    from xpra.platform.paths import get_xpra_command
+    cmd = get_xpra_command() + ["attach"]
+    if display_name := os.environ.get("DISPLAY", ""):
+        cmd += [display_name]
+    # options has been "fixed up", make sure this has too:
+    fixup_options(defaults)
+    for x in CLIENT_OPTIONS:
+        f = x.replace("-", "_")
+        try:
+            d = getattr(defaults, f)
+            c = getattr(options, f)
+        except Exception as e:
+            warn(f"error on {f}: {e}")
+            continue
+        if c != d:
+            if OPTION_TYPES.get(x) is list:
+                v = ",".join(str(i) for i in c)
+            else:
+                v = str(c)
+            cmd.append(f"--{x}={v}")
+    env = get_saved_env()
+    proc = Popen(cmd, env=env, start_new_session=POSIX and not OSX)
+    get_child_reaper().add_process(proc, "client-attach", cmd, ignore=True, forget=False)

@@ -4,17 +4,30 @@
 # Enable clipboard forwarding:
 #clipboard = yes
 #clipboard = no
+# Synchronize all the selections supported by the platform
+# (ie: also the `PRIMARY` selection with MS Windows and MacOS clients):
+#clipboard = all
 # Can also be used to specify a different keyboard implementation:
 #clipboard = GDK
 #clipboard = translated
 #clipboard = default
-#clipboard = auto
-clipboard = yes
+clipboard = auto
 
 # Direction of clipboard transfers:
 #clipboard-direction = to-server
 #clipboard-direction = to-client
 clipboard-direction = both
+
+# Clipboard targets (data formats) which can be exchanged:
+# `safe` is the default list of targets, made of the groups `text`, `uri`, `rtf`, `pdf` and `image`,
+# `no-GROUP` removes a group, `all` allows every target,
+# any other value is a regular expression matching the whole target name
+# (the formats carrying serialized objects are always discarded)
+#clipboard-targets = all
+#clipboard-targets = text
+#clipboard-targets = safe,no-image
+#clipboard-targets = safe,chromium/x-web-custom-data,application/x-openoffice-.*
+clipboard-targets = safe
 
 # Forward notifications:
 notifications = %(notifications)s
@@ -48,3 +61,4 @@ remote-logging = %(remote_logging)s
 # env = XPRA_USE_ALIASES=0
 # env = XPRA_DEFAULT_VFB_RESOLUTION=1920x1080
 # env = XPRA_DEFAULT_DESKTOP_VFB_RESOLUTION=1024x768
+%(env)s

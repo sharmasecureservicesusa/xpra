@@ -1,10 +1,13 @@
 #!/bin/bash
 
+MACOS_SCRIPT_DIR=$( cd -- "$( dirname -- "${BASH_SOURCE[0]}" )" &> /dev/null && pwd )
+cd "${MACOS_SCRIPT_DIR}" || exit 1
 
-CLIENT_ONLY="${CLIENT_ONLY:=0}"
-APP_NAME="Xpra"
-if [ "${CLIENT_ONLY}" == "1" ]; then
-	APP_NAME="Xpra-Client"
+LIGHT="${LIGHT:=1}"
+if [ "${LIGHT}" == "1" ]; then
+  APP_NAME="Xpra-Light"
+else
+  APP_NAME="Xpra"
 fi
 APP_DIR="./image/${APP_NAME}.app"
 
@@ -18,59 +21,46 @@ fi
 #get the version and build info from the python build records:
 export PYTHONPATH="${APP_DIR}/Contents/Resources/lib/python/"
 PYTHON="${PYTHON:=python}"
-VERSION=`${PYTHON} -c "from xpra import __version__;import sys;sys.stdout.write(__version__)"`
-REVISION=`${PYTHON} -c "from xpra import src_info;import sys;sys.stdout.write(str(src_info.REVISION))"`
-REV_MOD=`${PYTHON} -c "from xpra import src_info;import sys;sys.stdout.write(['','M'][src_info.LOCAL_MODIFICATIONS>0])"`
-BUILD_BIT=`${PYTHON} -c "from xpra import build_info;import sys;sys.stdout.write(str(build_info.BUILD_BIT))"`
-BUILD_INFO="${BUILD_INFO}-Python3"
-if [ "$BUILD_BIT" != "32bit" ]; then
-	BUILD_INFO="${BUILD_INFO}-x86_64"
-fi
+VERSION=$(${PYTHON} -c "from xpra import __version__;import sys;sys.stdout.write(__version__)")
+REVISION=$(${PYTHON} -c "from xpra import src_info;import sys;sys.stdout.write(str(src_info.REVISION))")
+REV_MOD=$(${PYTHON} -c "from xpra import src_info;import sys;sys.stdout.write(['','M'][src_info.LOCAL_MODIFICATIONS>0])")
+BUILD_INFO="${BUILD_INFO}-$(uname -m)"
 
 PKG_FILENAME="$APP_NAME$BUILD_INFO-$VERSION-r$REVISION$REV_MOD.pkg"
-rm -f ./image/$PKG_FILENAME >& /dev/null
-echo "Making $PKG_FILENAME"
+rm -f "./image/${PKG_FILENAME}" >& /dev/null
+echo "Making ${PKG_FILENAME}"
 
 #create directory structure:
-rm -fr ./image/flat ./image/root
-mkdir -p ./image/flat/base.pkg ./image/flat/Resources/en.lproj
-mkdir -p ./image/root/Applications
-rsync -rplogt ${APP_DIR} ./image/root/Applications/
+rm -fr "./image/flat" "./image/root" "./image/scripts"
+mkdir -p "./image/flat/Resources/en.lproj"
+mkdir -p "./image/root/Applications"
+ditto "${APP_DIR}" "./image/root/Applications/${APP_NAME}.app"
 
 #add launchd agent:
-#mkdir -p ./image/root/System/Library/LaunchAgents/
-#cp ./org.xpra.Agent.plist ./image/root/System/Library/LaunchAgents/
-
-pushd ./image/root >& /dev/null
-find . | cpio -o --format odc --owner 0:80 | gzip -c > ../flat/base.pkg/Payload
-popd >& /dev/null
-
-FILECOUNT=`find ./image/root | wc -l`
-DISKUSAGE=`du -sk ./image/root`
+mkdir -p "./image/root/Library/LaunchAgents/"
+cp "./org.xpra.Agent.plist" "./image/root/Library/LaunchAgents/"
 
 #add the postinstall fix script (cups backend and shortcuts)
 mkdir ./image/scripts
 cp postinstall ./image/scripts/
 chmod +x ./image/scripts/postinstall
-pushd ./image/scripts >& /dev/null
-find . | cpio -o --format odc --owner 0:80 | gzip -c > ../flat/base.pkg/Scripts
-popd >& /dev/null
 
-mkbom -u 0 -g 80 ./image/root ./image/flat/base.pkg/Bom
+# always install into /Applications,
+# never "upgrade" another copy of the app found elsewhere (ie: on the Desktop):
+pkgbuild --analyze --root "./image/root" "./image/flat/components.plist"
+i=0
+while plutil -extract "${i}" raw "./image/flat/components.plist" > /dev/null 2>&1; do
+	plutil -replace "${i}.BundleIsRelocatable" -bool NO "./image/flat/components.plist"
+	i=$((i+1))
+done
 
-cat > ./image/flat/base.pkg/PackageInfo << EOF
-<pkg-info format-version="2" identifier="org.xpra.pkg" version="$VERSION" install-location="/" auth="root">
-  <payload installKBytes="$DISKUSAGE" numberOfFiles="$FILECOUNT"/>
-  <scripts>
-	<postinstall file="./postinstall"/>
-  </scripts>
-  <bundle-version>
-	<bundle id="org.xpra.${APP_NAME}" CFBundleIdentifier="org.xpra.${APP_NAME}" path="./Applications/${APP_NAME}.app" CFBundleVersion="$VERSION">
-		<bundle id="org.xpra.Xpra_NoDock" CFBundleIdentifier="org.xpra.Xpra_NoDock" path="./Contents/Xpra_NoDock.app" CFBundleVersion="$VERSION"/>
-	</bundle>
-  </bundle-version>
-</pkg-info>
-EOF
+# use pkgbuild rather than cpio for the payload,
+# so the extended attributes holding the signatures of scripts are preserved:
+pkgbuild --root "./image/root" --component-plist "./image/flat/components.plist" \
+	--scripts "./image/scripts" \
+	--identifier "org.xpra.pkg" --version "$VERSION" \
+	--install-location "/" --ownership recommended \
+	"./image/flat/base.pkg" || exit 1
 
 cat > ./image/flat/Distribution << EOF
 <?xml version="1.0" encoding="utf-8"?>
@@ -89,34 +79,23 @@ cat > ./image/flat/Distribution << EOF
 	<choice id="choice1" title="base">
 		<pkg-ref id="org.xpra.pkg"/>
 	</choice>
-	<pkg-ref id="org.xpra.pkg" installKBytes="$DISKUSAGE" version="$VERSION" auth="Root">#base.pkg</pkg-ref>
+	<pkg-ref id="org.xpra.pkg" version="$VERSION" auth="Root">base.pkg</pkg-ref>
 </installer-script>
 EOF
 
 #add license and background files to image:
-cp background.png GPL.rtf ./image/flat/Resources/en.lproj/
+cp "background.png" "GPL.rtf" "./image/flat/Resources/en.lproj/"
 
-pushd ./image/flat >& /dev/null
-xar --compression none -cf "../$PKG_FILENAME" *
-popd >& /dev/null
+productbuild --distribution "./image/flat/Distribution" \
+	--resources "./image/flat/Resources" --package-path "./image/flat" \
+	"./image/${PKG_FILENAME}" || exit 1
 
 #clean temporary build directories
-rm -fr ./image/flat ./image/root ./image/scripts
-
-if [ ! -z "${CODESIGN_KEYNAME}" ]; then
-		echo "Signing with key '${CODESIGN_KEYNAME}'"
-		productsign --sign "${CODESIGN_KEYNAME}" ./image/$PKG_FILENAME ./image/$PKG_FILENAME.signed
-		if [ "$?" == "0" ]; then
-			ls -la ./image/*pkg*
-			mv ./image/$PKG_FILENAME.signed ./image/$PKG_FILENAME
-		fi
-else
-		echo "PKG Signing skipped (no keyname)"
-fi
+rm -fr "./image/flat" "./image/root" "./image/scripts"
 
 #show resulting file and copy it to the desktop
-du -sm ./image/$PKG_FILENAME
-cp ./image/$PKG_FILENAME ~/Desktop/
+du -sm "./image/$PKG_FILENAME"
+ditto "./image/$PKG_FILENAME" "${HOME}/Desktop/"
 
 echo "Done PKG"
 echo "*******************************************************************************"

@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 
 import gi
-gi.require_version('Gtk', '3.0')
-from gi.repository import Gtk, GLib	#pylint: disable=wrong-import-position
+gi.require_version('Gtk', '3.0')  # @UndefinedVariable
+from gi.repository import Gtk, GLib	#pylint: disable=wrong-import-position @UnresolvedImport
 
 
 def make_window(OR=False):
@@ -22,7 +22,7 @@ def make_window(OR=False):
 	w_e = Gtk.Entry()
 	w_e.set_max_length(64)
 	hbox.add(w_e)
-	hbox.add(Gtk.Label("x"))
+	hbox.add(Gtk.Label(label="x"))
 	h_e = Gtk.Entry()
 	h_e.set_max_length(64)
 	hbox.add(h_e)

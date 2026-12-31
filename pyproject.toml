@@ -1,0 +1,131 @@
+[build-system]
+requires = ["setuptools", "cython>=3.0.6"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "xpra"
+version = "8.0"
+authors = [
+    {name = "Antoine Martin", email = "antoine@xpra.org"},
+    {name = "Nathaniel Smith", email = "njs@pobox.com"},
+    {name = "Arthur Huillet"},
+]
+maintainers = [
+    {name = "Antoine Martin", email = "antoine@xpra.org"},
+]
+description = "multi-platform screen and application forwarding system"
+readme = "README.md"
+requires-python = ">=3.12"
+keywords = ["remote"]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Environment :: Console",
+    "Environment :: X11 Applications :: GTK",
+    "Intended Audience :: End Users/Desktop",
+    "License :: OSI Approved :: GNU General Public License v2 or later (GPLv2+)",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: POSIX",
+    "Operating System :: MacOS :: MacOS X",
+    "Programming Language :: Python",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+]
+dependencies = [
+]
+
+
+[project.license]
+name = "GPL-2.0-or-later"
+file = "COPYING"
+
+
+[project.urls]
+"Homepage" = "https://xpra.org/"
+"Source" = "https://github.com/Xpra-org/xpra"
+"Funding" = "https://github.com/sponsors/totaam"
+"Documentation" = "https://xpra-org.github.io/xpra/"
+
+
+[project.optional-dependencies]
+gui = [
+    "pyopengl",
+    "pyopengl_accelerate",
+]
+cli = [
+    # network features:
+    "asyncssh",
+    "paramiko",
+    "pyopenssl",
+    "cryptography",
+    "uvloop",
+    "aioquic>=1.9.0",
+    #"dbus",
+    "socks",
+    "pysocks",
+    "netifaces",
+    "dns",
+    #"avahi",
+    "zeroconf",
+    # printing, etc:
+    "cups",
+    "psutil",
+    "cpuinfo",
+    "setproctitle",
+    "pyxdg",
+    # libraries used by codecs:
+    "numpy",
+    "pycuda",
+    "pynvml",
+    # authentication modules:
+    "kerberos",
+    "gssapi",
+    "ldap3",
+    "ldap",
+    "oauthlib",
+    "pyu2f",
+    "scramp",
+]
+
+
+# these scripts are mangled, don't use them
+# [project.scripts]
+# xpra = "xpra.scripts.main:main"
+# [project.gui-scripts]
+# xpra_launcher = "xpra.client.gtk3.launcher:main"
+
+
+[tool.ruff]
+line-length = 120
+
+[tool.ruff.lint]
+ignore = ["E741"]
+
+
+[tool.flake8]
+max-line-length = 150
+exclude = ["xpra/gtk/examples/*.py", "xpra/platform/win32/*", "xpra/platform/darwin/*"]
+ignore = ["E203", "E231", "E225", "E226", "E252", "E221", "E741", "E262", "E265", "W503"]
+per-file-ignores = """
+    setup.py:E241,E402,W504
+    xpra/audio/gstreamer_util.py:E241
+    xpra/keyboard/layouts.py:E241,E501
+    xpra/x11/server/seamless.py:E241
+    xpra/codecs/nvidia/util.py:E241
+    xpra/codecs/loader.py:E241
+    xpra/codecs/checks.py:E501
+    xpra/gtk/versions.py:E241
+    xpra/client/gui/paint_colors.py:E241
+    xpra/config/defaults.py:E241
+    xpra/config/types.py:E241
+    xpra/net/rfb/d3des.py:E241
+    xpra/server/source/source_stats.py:E116,E501
+    xpra/server/window/compress.py:E501
+    xpra/platform/gui.py:E241
+    xpra/platform/paths.py:E302
+    xpra/platform/posix/gui.py:E241
+    tests/xpra/server/test_region.py:E241
+    tests/xpra/test_apps/test_configure_request_position.py:E241
+    tests/xpra/test_fido2_hardware.py:E241
+"""

@@ -2,6 +2,9 @@
 # Network Connection
 
 # Enable shared memory transfers:
+# this can also be a list of paths, separated by the path separator:
+# each one is either the file to use for one mmap area,
+# or a directory where the mmap files can be found
 mmap = %(mmap)s
 
 # Set group ownership of the mmap file:
@@ -22,6 +25,14 @@ socket-permissions = 600
 # Share session with other users:
 #sharing = yes
 #sharing = no
+# 'sync' also synchronizes the window geometry, focus and pointer between clients,
+# individual subsystems can be selected using a comma separated list:
+#sharing = sync
+#sharing = sync-position,sync-focus,sync-pointer
+# 'combine' gives each client its own area of the virtual display,
+# with the clients' monitors placed side by side:
+# (requires a seamless server with RandR 1.6)
+#sharing = combine
 # Leave it up to the client, where it defaults to no
 # and this setting can then be changed from the system tray menu:
 sharing = auto
@@ -33,30 +44,15 @@ sharing = auto
 # and this setting can then be changed from the system tray menu:
 lock = auto
 
-# Compressors:
-#compressors = all
-#compressors = none
-#compressors = zlib
-compressors = none, lz4, lzo, zlib, brotli
-
-# Default compression (0 to 9):
-compression_level = 1
-
-# Packet encoders (at least one is required):
-#packet-encoders = bencode
-#packet-encoders = all
-packet-encoders = rencode, bencode, yaml
-
 # Socket directories (may be specified more than once):
 #socket-dirs = /tmp
 #socket-dirs = ~/.xpra
 #socket-dirs = /run/xpra
 %(socket_dirs)s
 
-# Where to create new sockets
-# (otherwise the first "socket-dirs" is used)
-#socket-dir = /tmp
-#socket-dir = ~/.xpra
+# Where to create and look for sockets:
+# all "socket-dirs" entries are used.
+# "socket-dir" is deprecated.
 
 # Session idle timeout in seconds:
 #idle-timeout = 120

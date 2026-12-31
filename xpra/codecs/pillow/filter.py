@@ -1,0 +1,154 @@
+# This file is part of Xpra.
+# Copyright (C) 2026 Antoine Martin <antoine@xpra.org>
+# Xpra is released under the terms of the GNU GPL v2, or, at your option, any
+# later version. See the file COPYING for details.
+
+import os
+from typing import Any
+from collections.abc import Sequence
+from PIL import Image, ImageFilter
+
+from xpra.codecs.debug import SAVE_TO_FILE, may_save_image
+from xpra.util.objects import typedict
+from xpra.codecs.image import ImageWrapper, PlanarFormat
+from xpra.codecs.constants import check_filter_setup, check_max_size, CSCSpec
+from xpra.util.str_fn import parse_function_call
+from xpra.log import Logger
+
+log = Logger("filter", "pillow")
+
+
+def get_type() -> str:
+    return "pillow"
+
+
+def get_version() -> tuple[int, int]:
+    return 6, 5
+
+
+def get_info() -> dict[str, Any]:
+    info: dict[str, Any] = {
+        "type": get_type(),
+        "version": get_version(),
+    }
+    return info
+
+
+def get_specs() -> Sequence[CSCSpec]:
+    return (
+        CSCSpec(
+            input_colorspace="BGRX", output_colorspaces=("BGRX", ),
+            codec_class=Filter, codec_type=get_type(),
+            setup_cost=0, min_w=2, min_h=2,
+            max_w=16*1024, max_h=16*1024,
+        ),
+    )
+
+
+def get_default_filters() -> Sequence[str]:
+    return (
+        "BLUR",
+        "CONTOUR",
+        "DETAIL",
+        "EDGE_ENHANCE",
+        "EDGE_ENHANCE_MORE",
+        "EMBOSS",
+        "FIND_EDGES",
+        "SHARPEN",
+        "SMOOTH",
+        "SMOOTH_MORE",
+        "BoxBlur(radius=10)",
+        "GaussianBlur(radius=10)",
+    )
+
+
+class Filter:
+    __slots__ = ("closed", "width", "height", "transform", "__weakref__")
+
+    def __init__(self):
+        self.closed = False
+        self.width = 0
+        self.height = 0
+        self.transform = None
+
+    def init_context(self, src_width: int, src_height: int, src_format: str,
+                     dst_width: int, dst_height: int, dst_format: str, options: typedict) -> None:
+        check_filter_setup("pillow filter", src_width, src_height, src_format, dst_width, dst_height, dst_format)
+        self.width = src_width
+        self.height = src_height
+        transform_str = options.strget("transform") or os.environ.get("XPRA_IMAGEFILTER_TRANSFORM", "BLUR")
+        if transform_str.isupper():  # ie: "BLUR"
+            self.transform = getattr(ImageFilter, transform_str)
+        else:
+            function_name, kwargs = parse_function_call(transform_str)
+            filter_class = getattr(ImageFilter, function_name)
+            self.transform = filter_class(**kwargs)
+        log("init_context options=%s, using %r=%s", options, transform_str, self.transform)
+
+    def clean(self) -> None:
+        self.closed = True
+
+    def is_closed(self) -> bool:
+        return self.closed
+
+    def get_info(self) -> dict[str,Any]:
+        info = get_info()
+        info["closed"] = self.closed
+        return info
+
+    def __repr__(self):
+        return "pillow filter"
+
+    def get_src_width(self) -> int:
+        return self.width
+
+    def get_src_height(self) -> int:
+        return self.height
+
+    def get_src_format(self) -> str:
+        return "BGRX"
+
+    def get_dst_width(self) -> int:
+        return self.width
+
+    def get_dst_height(self) -> int:
+        return self.height
+
+    def get_dst_format(self) -> str:
+        return "BGRX"
+
+    def get_type(self) -> str:
+        return "pillow"
+
+    def convert_image(self, image: ImageWrapper) -> ImageWrapper:
+        width = image.get_width()
+        height = image.get_height()
+        check_max_size("pillow filter", width, height, self.width, self.height)
+        bgrx = image.get_plane(0)
+        img = Image.frombuffer("RGBA", (width, height), bgrx, "raw", "BGRA", image.get_rowstride())
+        pixel_format = image.get_pixel_format()
+        if pixel_format == "BGRX":
+            img.putalpha(255)
+        if SAVE_TO_FILE:
+            from xpra.codecs.image import to_png
+            png_data = to_png(img)
+            may_save_image("png", png_data)
+        modified = img.filter(self.transform)
+        bgrx = modified.tobytes("raw", "BGRA", 0, 1)
+        filtered = ImageWrapper(image.get_x(), image.get_y(), width, height, (bgrx,), pixel_format, image.get_depth(),
+                                width * 4, 4, planes=PlanarFormat.PACKED, thread_safe=True)
+        filtered.set_target_x(image.get_target_x())
+        filtered.set_target_y(image.get_target_y())
+        log("convert_image(%s)=%s (transform=%s)", image, filtered, self.transform)
+        return filtered
+
+
+def selftest(full=False):
+    from xpra.codecs.checks import testcsc
+    from xpra.codecs.pillow import filter
+    filter.Converter = filter.Filter
+    testcsc(filter, full)
+
+
+if __name__ == "__main__":
+    selftest(True)

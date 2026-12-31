@@ -1,295 +1,689 @@
 # This file is part of Xpra.
-# Copyright (C) 2010-2021 Antoine Martin <antoine@xpra.org>
+# Copyright (C) 2010 Antoine Martin <antoine@xpra.org>
 # Xpra is released under the terms of the GNU GPL v2, or, at your option, any
 # later version. See the file COPYING for details.
 
-%define _disable_source_fetch 0
-%define version 4.2
+#we manage the scripts for multiple python versions,
+#so don't mangle the shebangs:
+%undefine __brp_mangle_shebangs
+%undefine __pythondist_requires
+%undefine __python_requires
+#and don't add dependencies we don't need:
+AutoReqProv: no
+autoreq: no
+autoprov: no
+%global __requires_exclude ^(libnvjpeg|libnvidia-|libpipewire).*\\.so.*$
+%global __requires_exclude %__requires_exclude|^/usr/bin/python.*$
 
-%{!?__python3: %define __python3 python3}
-%{!?python3_sitearch: %global python3_sitearch %(%{__python3} -c "from distutils.sysconfig import get_python_lib; print(get_python_lib(1))")}
+%if 0%{?fedora}%{?el10}
+%global debug_package %{nil}
+%endif
+%if 0%{?fedora}
+%global wayland 1
+# Fedora 44 moved wlroots 0.19 to the `wlroots0.19` compat package:
+%if 0%{?fedora} >= 44
+%global wlroots_version 0.20
+%else
+%global wlroots_version 0.19
+%endif
+%endif
 
+#on RHEL, there is only one python>=3.10 build at present,
+#so this package can use the canonical name 'xpra',
+#but on Fedora, we only use the main package for the default python3
+%global python3 python3
+%global package_prefix xpra
+%global py3rpmname python3
+%global pygobject_requires %{py3rpmname}-gobject
+
+%if "%{getenv:PYTHON3}" != ""
+%global python3 %{getenv:PYTHON3}
+%global py3rpmname %(echo %{python3} | sed 's/t$/-freethreading/')
+# Older interpreter-specific RPMs leak callback closures with GI >= 1.72 (#5044).
+%global pygobject_requires %{py3rpmname}-gobject >= 3.44.2
+%if 0%{?fedora}
+%global package_prefix %{py3rpmname}-xpra
+%endif
+%define python3_sitelib %(%{python3} -Ic "from sysconfig import get_path; print(get_path('purelib').replace('/usr/local/', '/usr/'))" 2> /dev/null)
+%define python3_sitearch %(%{python3} -Ic "from sysconfig import get_path; print(get_path('platlib').replace('/usr/local/', '/usr/'))" 2> /dev/null)
+%endif
+
+%define pyqt6 0
+%define pyglet 0
 %define CFLAGS -O2
-%define DEFAULT_BUILD_ARGS --with-Xdummy --without-enc_x265	--pkg-config-path=%{_libdir}/xpra/pkgconfig --rpath=%{_libdir}/xpra --without-cuda_rebuild
 
+%if 0%{?fedora}
+%define DEFAULT_BUILD_ARGS --with-Xdummy --without-Xdummy_wrapper --without-evdi --without-cuda_rebuild --with-qt6_client --with-pyglet_client --with-tk_client
+%define pyglet 1
+%define pyqt6 1
+%endif
+
+%if 0%{?el8}
+%define DEFAULT_BUILD_ARGS --with-Xdummy --without-Xdummy_wrapper --without-evdi --without-cuda_rebuild --with-tk_client
+%endif
+
+%if 0%{?el9}
+%define DEFAULT_BUILD_ARGS --with-Xdummy --without-Xdummy_wrapper --without-evdi --without-cuda_rebuild --with-qt6_client --with-tk_client
+%define pyqt6 1
+%endif
+
+%if 0%{?el10}
+%define DEFAULT_BUILD_ARGS --without-evdi --without-cuda_rebuild --with-qt6_client --with-tk_client --without-docs --without-wireshark
+%define pyqt6 1
+%endif
+
+%define amf_codecs %(pkg-config --exists amf && echo 1)
+
+%global gnome_shell_extension input-source-manager@xpra_org
+
+%{!?nthreads: %global nthreads %(nproc)}
 %{!?update_firewall: %define update_firewall 1}
 %{!?run_tests: %define run_tests 0}
 %{!?with_selinux: %define with_selinux 1}
-#we only enable CUDA / NVENC with 64-bit builds:
-%ifarch x86_64
-%{!?with_cuda: %define with_cuda 1}
-%else
-%define with_cuda 0
-%endif
-%if 0%{?with_cuda}
-%define build_args %{DEFAULT_BUILD_ARGS}
-%else
-%define build_args %{DEFAULT_BUILD_ARGS} --without-cuda_kernels --without-nvenc --without-nvfbc
-%endif
 %global selinux_variants mls targeted
-%define selinux_modules cups_xpra xpra_socketactivation
-#we never want to depend on proprietary nvidia bits,
-#and we manage the codecs with a private library:
-%global __requires_exclude ^(libnvidia-|libavcodec|libavformat|libavutil|libswscale|libx264).*\\.so.*$
+%define selinux_modules cups_xpra xpra
 
-# no support for centos / rhel 7:
-%if 0%{?el7}
-echo CentOS 7.x is no longer supported
-exit 1
+%ifarch aarch64 riscv5
+%{!?nthreads: %global nthreads 1}
 %endif
 
-%if ! 0%{?revision_no}
-%if 0%(echo $XPRA_REVISION)
-%define revision_no 10.r%(echo $XPRA_REVISION)
-%else
-%define revision_no 10
-%endif
-%endif
-
-Name:				xpra
-Version:			%{version}
-Release:			%{revision_no}%{?dist}
+Name:				%{package_prefix}
+Version:			8.0
+# this problematic flag is forced upon us by Fedora:
+# https://github.com/Xpra-org/xpra/issues/4706
+Epoch:				1
 Summary:			Xpra gives you "persistent remote applications" for X.
 Group:				Networking
-License:			GPL-2.0+ AND BSD-3-Clause AND LGPL-3.0+ AND MIT
+License:			GPLv2+ and BSD and LGPLv3+ and MIT
 URL:				https://xpra.org/
 Packager:			Antoine Martin <antoine@xpra.org>
 Vendor:				https://xpra.org/
-Source:				xpra-%{version}.tar.xz
+Source:				https://xpra.org/src/xpra-%{version}.tar.xz
+#grab the full revision number from the source archive's src_info.py file:
+%define revision_no %(tar -OJxf %{SOURCE0} xpra-%{version}/xpra/src_info.py | sed 's/ //g' | grep -e "^REVISION=" | awk -F= '{print ".r"$2}' 2> /dev/null)
+%define cuda_arch %(arch)
+%{!?nvidia_codecs: %define nvidia_codecs %(pkg-config --exists cuda || pkg-config --exists cuda-%{cuda_arch} && echo 1)}
+%if 0%{?nvidia_codecs}
+%define build_args %{DEFAULT_BUILD_ARGS}
+%else
+%define build_args %{DEFAULT_BUILD_ARGS} --without-nvidia
+%endif
+
+Release:			10%{revision_no}%{?dist}
 #rpm falls over itself if we try to make the top-level package noarch:
 #BuildArch: noarch
-BuildRoot:			%{_tmppath}/%{name}-%{version}-root
-Requires:			xpra-common = %{version}-%{release}
-Requires:			xpra-html5
-Requires:			python3-xpra-client = %{version}-%{release}
-Requires:			python3-xpra-server = %{version}-%{release}
-%if 0%{?fedora}
-Requires:			python3-xpra-audio = %{version}-%{release}
-%else
-Suggests:			python3-xpra-audio = %{version}-%{release}
+BuildRoot:			%{_tmppath}/%{package_prefix}-%{version}-root
+BuildRequires:		tar
+BuildRequires:		grep
+BuildRequires:		gawk
+BuildRequires:		gcc
+%if 0%{?fedora}0%{nvidia_codecs}
+BuildRequires:		clang
+%endif
+BuildRequires:		gcc-c++
+BuildRequires:		%{py3rpmname}-cython
+BuildRequires:		pkgconfig
+BuildRequires:		%{py3rpmname}-setuptools
+BuildRequires:		coreutils
+%if "%{python3}"=="python3"
+# this avoids some build warnings when available (so only for "python3"):
+BuildRequires:      python3-packaging
+%endif
+Recommends:			xpra-html5 >= 5
+Requires:			%{package_prefix}-common = %{version}-%{release}
+Requires:			%{package_prefix}-codecs = %{version}-%{release}
+Recommends:			%{package_prefix}-codecs-extra = %{version}-%{release}
+Recommends:			%{package_prefix}-codecs-amd = %{version}-%{release}
+Recommends:			%{package_prefix}-codecs-nvidia = %{version}-%{release}
+Recommends:			%{package_prefix}-x11 = %{version}-%{release}
+Requires:			%{package_prefix}-client-gtk3 = %{version}-%{release}
+Requires:			%{package_prefix}-server = %{version}-%{release}
+Recommends:			%{package_prefix}-audio = %{version}-%{release}
+Suggests:           %{package_prefix}-client-tk = %{version}-%{release}
+Suggests:           %{package_prefix}-client-terminal = %{version}-%{release}
+Suggests:			%{package_prefix}-server-wayland = %{version}-%{release}
+Suggests:           %{package_prefix}-wayland = %{version}-%{release}
+%if 0%{?pyqt6}
+Suggests:           %{package_prefix}-client-qt6 = %{version}-%{release}
+%endif
+%if 0%{?pyglet}
+Suggests:           %{package_prefix}-client-pyglet = %{version}-%{release}
+%endif
+Conflicts:			python3-xpra < 6
+Obsoletes:			python3-xpra < 6
+%if "%{package_prefix}"!="xpra"
+Provides:           xpra = %{version}-%{release}
+%endif
+%if !0%{?el10}
+BuildRequires:      wireshark-cli
 %endif
 %description
 Xpra gives you "persistent remote applications" for X. That is, unlike normal X applications, applications run with xpra are "persistent" -- you can run them remotely, and they don't die if your connection does. You can detach them, and reattach them later -- even from another computer -- with no loss of state. And unlike VNC or RDP, xpra is for remote applications, not remote desktops -- individual applications show up as individual windows on your screen, managed by your window manager. They're not trapped in a box.
 
 So basically it's screen for remote X apps.
 
-This metapackage installs the python3 version of xpra in full, including the python client, server and HTML5 client.
+This metapackage installs the %{python3} build of xpra in full,
+including the python client, server and HTML5 client.
 
 
-%package common
+%package -n xpra-filesystem
+Summary:			Common filesystem files for all xpra packages
+Provides:           %{package_prefix}-filesystem = %{version}-%{release}
+BuildArch:          noarch
+Requires(post):     coreutils
+%if 0%{?fedora}
+#installs selinux policy:
+Requires(post):		policycoreutils
+Requires(preun):    policycoreutils
+%endif
+Conflicts:			xpra < 6
+Conflicts:			python3-xpra < 6
+%description -n xpra-filesystem
+This package contains the files (mostly configuration files and top level scripts)
+which are shared between all installations of xpra.
+This package is independent of the python version used.
+
+
+%package -n %{package_prefix}-common
 Summary:			Common files for xpra packages
 Group:				Networking
-BuildArch:			noarch
+Provides:           %{package_prefix}-common = %{version}-%{release}
+%if 0%{?fedora} >= 42
+# autoprov is disabled above, so we must declare the python dist provides ourselves (#5150)
+Provides:           %{python3}dist(xpra) = %{version}
+%if "%{getenv:PYTHON3}" == ""
+Provides:           python%{python3_version}dist(xpra) = %{version}
+%endif
+%endif
 Requires(pre):		shadow-utils
-Conflicts:			xpra < 2.1
+Conflicts:			xpra < 6
+Obsoletes:			xpra-common-client < 6
+Obsoletes:			xpra-common-server < 6
+%if ! 0%{?el10}
 BuildRequires:		pandoc
-BuildRequires:		libfakeXinerama
-%description common
-This package contains the files which are shared between all the xpra packages.
-
-%package common-client
-Summary:			Common files for xpra client packages
-Group:				Networking
-BuildArch:			noarch
-Requires:			xpra-common = %{version}-%{release}
-BuildRequires:		desktop-file-utils
-Requires(post):		desktop-file-utils
-Requires(postun):	desktop-file-utils
-%description common-client
-This package contains the files which are shared between all the xpra client packages.
-
-%package common-server
-Summary:			Common files for xpra server packages
-Group:				Networking
-BuildArch:			noarch
-Requires:			xpra-common
-%if 0%{?fedora}>=34
-Suggests:			xmodmap
-Suggests:			xrandr
-Requires:			xrdb
-%else
-Requires:			xorg-x11-server-utils
 %endif
-Requires:			xorg-x11-drv-dummy
-Requires:			xorg-x11-xauth
-Requires:			selinux-policy
-Requires(post):		openssl
-Requires(post):		systemd-units
-Requires(preun):	systemd-units
-Requires(postun):	systemd-units
-Recommends:		xterm
-Recommends:		libfakeXinerama
-Recommends:		mesa-dri-drivers
-Recommends:		redhat-menus
-Recommends:		gnome-menus
-Recommends:		gnome-icon-theme
-#allows the server to use software opengl:
-Recommends:		mesa-libOSMesa
-BuildRequires:		systemd-devel
-BuildRequires:		checkpolicy
-BuildRequires:		selinux-policy-devel
-BuildRequires:		pam-devel
-%if 0%{?run_tests}
-BuildRequires:		dbus-x11
-BuildRequires:		dbus-tools
-BuildRequires:		tigervnc
-BuildRequires:		xorg-x11-server-Xorg
-BuildRequires:		xorg-x11-server-Xvfb
-BuildRequires:		xorg-x11-drv-dummy
 BuildRequires:		which
+Requires:			%{py3rpmname}
+Requires:			%{pygobject_requires}
+Recommends:         xpra-filesystem >= 5
+Recommends:         lsb_release
+Recommends:			%{py3rpmname}-pillow
+Recommends:			%{py3rpmname}-cryptography
+Recommends:			%{py3rpmname}-netifaces
+Recommends:			%{py3rpmname}-dbus
+Recommends:			%{py3rpmname}-dns
+Recommends:			%{py3rpmname}-asyncssh
+Recommends:			%{py3rpmname}-paramiko
+# the rust-xpra client needs yaml:
+Recommends:			%{py3rpmname}-pyyaml
+Suggests:			%{py3rpmname}-kerberos
+Suggests:			%{py3rpmname}-gssapi
+Suggests:			%{py3rpmname}-scramp
+Suggests:			%{py3rpmname}-ldap
+Suggests:			%{py3rpmname}-ldap3
+Suggests:           %{py3rpmname}-cpuinfo
+Recommends:			%{py3rpmname}-aioquic >= 1.9.0
+Recommends:			%{py3rpmname}-zeroconf
+BuildRequires:		pkgconfig(liblz4)
+Requires:			lz4-libs
+BuildRequires:		pkgconfig(libzstd)
+Requires:			libseccomp
+BuildRequires:		xxhash-devel
+Requires:			xxhash-libs
+BuildRequires:		pkgconfig(libbrotlidec)
+BuildRequires:		pkgconfig(libbrotlienc)
+BuildRequires:		pkgconfig(libseccomp)
+Recommends:			brotli
+%if ! 0%{?el10}
+BuildRequires:		pkgconfig(libqrencode)
 %endif
-Requires(post):  	/usr/sbin/semodule, /usr/sbin/semanage, /sbin/restorecon, /sbin/fixfiles
-Requires(postun):	/usr/sbin/semodule, /usr/sbin/semanage, /sbin/restorecon, /sbin/fixfiles
-%description common-server
-This package contains the files which are shared between all the xpra server packages.
-
-%package -n python3-xpra
-Summary:			Xpra gives you "persistent remote applications" for X. Python3 build.
-Group:				Networking
-Requires:			xpra-common = %{version}-%{release}
-Requires:			python3
-Requires:			python3-lz4
-Requires:			python3-pillow
-Requires:			python3-rencode
-Requires:			python3-numpy
-Requires:			libyuv
-Requires:			libvpx
-Conflicts:			libvpx-xpra
-Obsoletes:          libvpx-xpra < 1.8
-Requires:			x264-xpra
-Requires:			ffmpeg-xpra
-Requires:			turbojpeg
-Requires:			python3-cryptography
-Requires:			python3-gobject
-Recommends:			python3-inotify
-Recommends:			python3-netifaces
-Recommends:			python3-dbus
+Recommends:			qrencode
+BuildRequires:		%{pygobject_requires}
 %if 0%{?el8}
-Recommends:			python3-avahi
-%else
-%if 0%{?fedora}
-Recommends:			python3-zeroconf
-%endif
-%endif
-Recommends:			python3-dns
-Recommends:			python3-paramiko
-#Recommends:			python3-lzo
-Recommends:         python3-kerberos
-Recommends:         python3-gssapi
-Recommends:         python3-ldap
-Recommends:         python3-ldap3
-Recommends:         python3-brotli
-#Suggests:           python3-cpuinfo
-Requires:			libwebp
-BuildRequires:		libwebp-devel
-BuildRequires:		turbojpeg-devel
-BuildRequires:		libyuv-devel
-BuildRequires:		gcc
-BuildRequires:		gcc-c++
-BuildRequires:		python3
-BuildRequires:		python3-devel
-BuildRequires:		python3-Cython
-BuildRequires:		python3-gobject
+# el8 predates the rename to python3-gobject-devel:
 BuildRequires:		pygobject3-devel
-BuildRequires:		python3-cairo-devel
-BuildRequires:		libvpx-devel
-BuildRequires:		x264-xpra-devel
-BuildRequires:		ffmpeg-xpra-devel
-BuildRequires:		libyuv-devel
-BuildRequires:		gtk3-devel
-BuildRequires:		gobject-introspection-devel
-%if 0%{?run_tests}
-BuildRequires:		python3-cryptography
-BuildRequires:		python3-rencode
-BuildRequires:		python3-numpy
+%else
+BuildRequires:		python3-gobject-devel
 %endif
-%description -n python3-xpra
-This package contains the python3 build of xpra.
+BuildRequires:		pkgconfig(pygobject-3.0)
+BuildRequires:		pkgconfig(py3cairo)
+BuildRequires:		pkgconfig(gtk+-3.0)
+BuildRequires:		pkgconfig(gobject-introspection-1.0)
+%if 0%{?run_tests}
+BuildRequires:		%{py3rpmname}-cryptography
+BuildRequires:		%{py3rpmname}-numpy
+%endif
+%description -n %{package_prefix}-common
+This package contains the files which are shared between the xpra client and server packages.
 
-%package -n python3-xpra-audio
-Summary:			python3 build of xpra audio support
-Group:				Networking
-Requires:			python3-xpra = %{version}-%{release}
-Requires:			python3-gstreamer1
+
+%package -n %{package_prefix}-codecs
+Summary:			Picture and video codecs for xpra clients and servers.
+Provides:           %{package_prefix}-codecs = %{version}-%{release}
+Suggests:			%{package_prefix}-codecs-extra
+Suggests:			%{package_prefix}-codecs-amd
+Suggests:			%{package_prefix}-codecs-nvidia
+Requires:			%{package_prefix}-common = %{version}-%{release}
+Requires:			%{py3rpmname}-pillow
+# remote codec uses client code to connect to are remote encoder server:
+Suggests:			%{package_prefix}-client
+BuildRequires:		pkgconfig(libdrm)
+BuildRequires:		pkgconfig(libpipewire-0.3)
+Requires:			libdrm
+#pipewire is optional: the codec just won't load if the library is missing
+Recommends:			pipewire-libs
+BuildRequires:		pkgconfig(vpx)
+Requires:			libvpx
+Obsoletes:          libvpx-xpra < 1.8
+BuildRequires:		pkgconfig(libwebp)
+Requires:			libwebp
+BuildRequires:		pkgconfig(libturbojpeg)
+Requires:			turbojpeg
+BuildRequires:		pkgconfig(openjph)
+Requires:			libopenjph
+BuildRequires:		pkgconfig(libyuv)
+Requires:			libyuv
+BuildRequires:      libaom-devel
+Requires:           libaom
+%if ! 0%{?el8}
+BuildRequires:      libdav1d-devel
+Requires:           libdav1d
+#libvpl is Intel only:
+%ifnarch aarch64 %{riscv}
+BuildRequires:		libvpl-devel
+Requires:			libvpl
+Recommends:			intel-vpl-gpu-rt
+%endif
+BuildRequires:		libva-devel
+Requires:			libva
+%endif
+%ifnarch %{riscv}
+%if 0%{?rhel}
+#on EL clones we link our own private 'xpra-openh264' library so that it never
+#conflicts with the distro 'openh264' / 'noopenh264' packages (see #4626):
+BuildRequires:		xpra-openh264-devel
+Requires:			xpra-openh264
+%else
+BuildRequires:		pkgconfig(openh264)
+Requires:			openh264
+%endif
+%endif
+#not available yet:
+#BuildRequires:		libevdi-devel
+#Requires:			libevdi
+#this is a downstream package - it should not be installed:
+Conflicts:			xpra-codecs-freeworld
+%description -n %{package_prefix}-codecs
+This package contains extra picture and video codecs used by xpra clients and servers.
+
+
+%package -n %{package_prefix}-codecs-extras
+Summary:			Extra picture and video codecs for xpra clients and servers.
+Provides:           %{package_prefix}-codecs-extra = %{version}-%{release}
+Requires:			%{package_prefix}-codecs = %{version}-%{release}
+%if ! 0%{?el10}
+%ifnarch riscv64
+Recommends:			x264
+BuildRequires:		pkgconfig(x264)
+Requires:			libavif
+BuildRequires:		pkgconfig(libavif)
+%endif
+%endif
+%if 0%{?fedora}
+BuildRequires:		pkgconfig(libde265)
+Requires:			libde265
+%endif
+#pytorch filter:
+Suggests:			%{py3rpmname}-torch-vision
+%description -n %{package_prefix}-codecs-extras
+This package contains extra picture and video codecs used by xpra clients and servers.
+These codecs may have patent or licensing issues.
+
+
+%if 0%{amf_codecs}
+%package -n %{package_prefix}-codecs-amd
+Summary:			AMF video codecs for AMD GPUs
+Provides:           %{package_prefix}-codecs-amd = %{version}-%{release}
+Requires:			%{package_prefix}-codecs = %{version}-%{release}
+Requires:			libamdenc-amdgpu-pro
+%description -n %{package_prefix}-codecs-amd
+This package contains the video codecs for AMD GPUs,
+this is used by both xpra clients and servers.
+%endif
+
+
+%if 0%{?nvidia_codecs}
+%package -n %{package_prefix}-codecs-nvidia
+Summary:			Picture and video codecs that rely on NVidia GPUs and CUDA.
+Provides:           %{package_prefix}-codecs-nvidia = %{version}-%{release}
+BuildRequires:		cuda
+Requires:			%{package_prefix}-codecs = %{version}-%{release}
+Requires:			%{py3rpmname}-pycuda
+Recommends:			%{py3rpmname}-pynvml
+%description -n %{package_prefix}-codecs-nvidia
+This package contains the picture and video codecs that rely on NVidia GPUs and CUDA,
+this is used by both xpra clients and servers.
+%endif
+
+
+%package -n %{package_prefix}-audio
+Summary:			%{py3rpmname} build of xpra audio support
+Provides:           %{package_prefix}-audio = %{version}-%{release}
+Conflicts:			python3-xpra-audio < 6
+Obsoletes:			python3-xpra-audio < 6
+Requires:			%{package_prefix}-common = %{version}-%{release}
 Requires:			gstreamer1
 Requires:			gstreamer1-plugins-base
 Requires:			gstreamer1-plugins-good
 Recommends:			gstreamer1-plugin-timestamp
+Recommends:			gstreamer1-plugins-bad
 Recommends:			gstreamer1-plugins-ugly
 Recommends:			gstreamer1-plugins-ugly-free
-Recommends:			pulseaudio
-Recommends:			pulseaudio-utils
+%description -n %{package_prefix}-audio
+This package contains audio support for xpra.
+
+
+%package -n %{package_prefix}-audio-server
+Summary:			%{py3rpmname} build of xpra audio server support
+Provides:           %{package_prefix}-audio-server = %{version}-%{release}
+Requires:			%{package_prefix}-audio = %{version}-%{release}
+Requires:			pulseaudio
+Requires:			pulseaudio-module-x11
+Requires:			pulseaudio-utils
+Recommends:			pavucontrol
 %if 0%{?run_tests}
-Requires:			python3-gstreamer1
 BuildRequires:		gstreamer1
 BuildRequires:		gstreamer1-plugins-good
 BuildRequires:		pulseaudio
 BuildRequires:		pulseaudio-utils
 %endif
-%description -n python3-xpra-audio
-This package contains audio support for python2 builds of xpra.
+%description -n %{package_prefix}-audio-server
+This package contains audio support for xpra servers.
 
-%package -n python3-xpra-client
-Summary:			python3 build of xpra client
-Group:				Networking
-Requires:			xpra-common-client = %{version}-%{release}
-Requires:			python3-xpra = %{version}-%{release}
-BuildRequires:		python3-pyxdg
-BuildRequires:		python3-cups
-Recommends:			pinentry
-Recommends:			python3-xpra-audio
-Recommends:			python3-cups
-Recommends:			python3-pyopengl
-Recommends:			python3-pyu2f
-Recommends:			python3-pyxdg
-Recommends:         python3-psutil
-Recommends:         python3-qrencode
-Suggests:			python3-opencv
-#without this, the system tray is unusable with gnome!
-%if 0%{?el8}
-Recommends:			gnome-shell-extension-topicons-plus
-%else
-Suggests:			gnome-shell-extension-appindicator
-%endif
+
+%package -n %{package_prefix}-client
+Summary:			xpra client
+Provides:           %{package_prefix}-client = %{version}-%{release}
+Conflicts:			python3-xpra-client < 6
+Obsoletes:			python3-xpra-client < 6
+Requires:			xpra-filesystem >= 5
+Requires:			%{package_prefix}-common = %{version}-%{release}
+BuildRequires:		desktop-file-utils
+Requires(post):		desktop-file-utils
+Requires(postun):   shared-mime-info
+Requires(postun):	desktop-file-utils
+Recommends:			%{py3rpmname}-cups
+Recommends:		    %{py3rpmname}-pysocks
+Recommends:         NetworkManager-libnm
+Recommends:         libnotify
 Suggests:			sshpass
+%description -n %{package_prefix}-client
+This package contains the xpra client.
+
+
+%package -n %{package_prefix}-client-gtk3
+Summary:			GTK3 xpra client
+Provides:           %{package_prefix}-client-gtk3 = %{version}-%{release}
+Requires:			%{package_prefix}-client = %{version}-%{release}
+Requires:			gtk3
+# the Gtk typelibs need the cairo typelib, which nothing else pulls in since glib 2.80:
+Requires:			gobject-introspection
+Requires:           %{py3rpmname}-cairo
+# the size of the png and jpeg icons we receive is checked with Pillow before loading them:
+Requires:			%{py3rpmname}-pillow
+Requires(post):     coreutils
+Requires(postun):   gtk-update-icon-cache
+Requires(posttrans): gtk-update-icon-cache
+Recommends:			%{package_prefix}-codecs = %{version}-%{release}
+Recommends:			%{package_prefix}-x11 = %{version}-%{release}
+Recommends:			pinentry
+Recommends:			libayatana-appindicator-gtk3
+Recommends:			%{package_prefix}-audio
+Recommends:			%{py3rpmname}-pyopengl
+Recommends:			%{py3rpmname}-pyu2f
+Recommends:			%{py3rpmname}-fido2
+Recommends:         %{py3rpmname}-psutil
+Recommends:         ibus-libs
+Suggests:			sshpass
+Suggests:           %{package_prefix}-client-gnome
+Suggests:           %{package_prefix}-libcamera
 %if 0%{?run_tests}
 %if 0%{?fedora}
 BuildRequires:		xclip
 %endif
 %endif
-%description -n python3-xpra-client
-This package contains the python3 xpra client.
+%description -n %{package_prefix}-client-gtk3
+This package contains the GTK3 xpra client.
 
-%package -n python3-xpra-server
-Summary:			python3 build of xpra server
-Group:				Networking
-Requires:			xpra-common-server = %{version}-%{release}
-Requires:			python3-xpra = %{version}-%{release}
+
+%if 0%{?pyqt6}
+%package -n %{package_prefix}-client-qt6
+Summary:			Experimental xpra Qt6 client
+Provides:           %{package_prefix}-client-qt6 = %{version}-%{release}
+Requires:			%{package_prefix}-client = %{version}-%{release}
+Requires:			%{py3rpmname}-pyqt6
+%description -n %{package_prefix}-client-qt6
+This package contains an experimental client using the Qt6 toolkit.
+%endif
+
+%if 0%{?pyglet}
+%package -n %{package_prefix}-client-pyglet
+Summary:			Experimental xpra pyglet client
+Provides:           %{package_prefix}-client-pyglet = %{version}-%{release}
+Requires:			%{package_prefix}-client = %{version}-%{release}
+Requires:			%{py3rpmname}-pyglet
+%description -n %{package_prefix}-client-pyglet
+This package contains an experimental client using the pyglet toolkit.
+%endif
+
+
+%package -n %{package_prefix}-client-tk
+Summary:			Experimental xpra tk client
+Provides:           %{package_prefix}-client-tk = %{version}-%{release}
+Requires:			%{package_prefix}-client = %{version}-%{release}
+Requires:			%{py3rpmname}-tkinter
+Requires:			%{py3rpmname}-pillow-tk
+%description -n %{package_prefix}-client-tk
+This package contains an experimental client using the tkinter toolkit.
+
+
+%package -n %{package_prefix}-client-terminal
+Summary:			xpra terminal client
+Provides:           %{package_prefix}-client-terminal = %{version}-%{release}
+# the shared `xpra/client/gui` and `xpra/client/subsystem` modules
+# are packaged with the GTK3 client:
+Requires:			%{package_prefix}-client-gtk3 = %{version}-%{release}
+%description -n %{package_prefix}-client-terminal
+This package contains the client rendering to a terminal emulator
+using the kitty graphics protocol.
+
+
+%package -n %{package_prefix}-client-gnome
+Summary:			Gnome integration for the xpra client
+Provides:           %{package_prefix}-client-gnome = %{version}-%{release}
+Requires:			%{package_prefix}-client-gtk3 = %{version}-%{release}
+%if 0%{?el8}
+# sadly removed from Fedora and RHEL9
+Requires:			gnome-shell-extension-topicons-plus
+Requires(post):     gnome-shell
+%else
+Requires:			gnome-shell-extension-appindicator
+Requires(post):		gnome-shell-extension-common
+%endif
+%description -n %{package_prefix}-client-gnome
+This package installs the GNOME Shell extensions
+that can help in restoring the system tray functionality.
+It also includes the %{gnome_shell_extension} extension which
+is required for querying and activating keyboard input sources.
+
+
+%package -n %{package_prefix}-x11
+Summary:			X11 bindings
+Provides:           %{package_prefix}-x11 = %{version}-%{release}
+BuildRequires:		pkgconfig(xkbfile)
+BuildRequires:		pkgconfig(xtst)
+BuildRequires:		pkgconfig(xcomposite)
+BuildRequires:		pkgconfig(xdamage)
+%if 0%{?fedora}
+BuildRequires:		pkgconfig(xpresent)
+%endif
+BuildRequires:		pkgconfig(xres)
+BuildRequires:		pkgconfig(xfixes)
+BuildRequires:		pkgconfig(xrandr)
+Requires:			%{package_prefix}-common = %{version}-%{release}
+Requires:			libxkbfile
+Requires:			libXtst
+Requires:			libXcomposite
+Requires:			libXdamage
+Requires:			libXres
+Requires:			libXfixes
+Requires:			libXrandr
+Suggests:           xterm
+Suggests:           xclip
+Suggests:           glx-utils
+Suggests:           xprop
+Suggests:           xrandr
+Suggests:           xdpyinfo
+Suggests:           xdriinfo
+Suggests:           xwininfo
+Suggests:           VirtualGL
+%if 0%{?fedora}
+Suggests:			xmodmap
+Suggests:			xrandr
+Recommends:			xrdb
+%endif
+%if 0%{?el9}%{?el8}
+Requires:			xorg-x11-server-utils
+%endif
+%if 0%{?el10}
+Requires:			weston
+Requires:			xorg-x11-server-Xwayland
+# `xpra_weston_xvfb` uses the `xpra wait-for-wayland` subcommand:
+Recommends:			%{package_prefix}-wayland = %{version}-%{release}
+%else
+Requires:			xorg-x11-drv-dummy
+%endif
+Requires:			xorg-x11-xauth
+Recommends:			xterm
+Recommends:			mesa-dri-drivers
+Recommends:         %{py3rpmname}-lxml
+Recommends:         ibus-libs
+%description -n %{package_prefix}-x11
+This package contains the x11 bindings
+
+
+%package -n %{package_prefix}-server
+Summary:			xpra server
+Provides:           %{package_prefix}-server = %{version}-%{release}
+Conflicts:			python3-xpra-server < 6
+Obsoletes:			python3-xpra-server < 6
+Requires:			xpra-filesystem >= 5
+Requires:			%{package_prefix}-common = %{version}-%{release}
+Recommends:			%{package_prefix}-x11 = %{version}-%{release}
+Recommends:			%{package_prefix}-client = %{version}-%{release}
+Recommends:			%{package_prefix}-codecs = %{version}-%{release}
+Recommends:			%{package_prefix}-codecs-extra = %{version}-%{release}
+Recommends:			%{package_prefix}-codecs-nvidia = %{version}-%{release}
+Recommends:			%{package_prefix}-codecs-amd = %{version}-%{release}
 Recommends:			cups-filters
 Recommends:			cups-pdf
-Recommends:			python3-cups
+Recommends:			%{py3rpmname}-cups
 Recommends:			dbus-x11
-Recommends:			gtk3-immodule-xim
-Recommends:			python3-setproctitle
+Recommends:			%{py3rpmname}-setproctitle
 Recommends:			librsvg2
-%if %{with_cuda}
-Recommends:			python3-pynvml
-Recommends:			python3-pycuda
+# the Rsvg typelib needs the cairo typelib, which nothing else pulls in since glib 2.80:
+Requires:			gobject-introspection
+Recommends:			ibus
+Recommends:			%{py3rpmname}-pyxdg
+Recommends:         %{py3rpmname}-watchdog
+Recommends:			xdg-menu
+Suggests:			gtk3
+Suggests:			gtk3-immodule-xim
+%if 0%{?fedora} >= 42
+# so we can convert desktop backgrounds to a format that can actually be used:
+Recommends:			libjxl-utils
 %endif
 Suggests:			tcp_wrappers-libs
-Suggests:			python3-ldap3
-Suggests:			python3-ldap
-BuildRequires:		gcc
-BuildRequires:		gcc-c++
-BuildRequires:		python3-Cython
-BuildRequires:		libxkbfile-devel
-BuildRequires:		libXtst-devel
-BuildRequires:		libXcomposite-devel
-BuildRequires:		libXdamage-devel
-#once the server is fully ported over to python3:
-#Recommends:		python3-uinput
-%description -n python3-xpra-server
-This package contains the python3 xpra server.
+Suggests:			%{py3rpmname}-ldap3
+Suggests:			%{py3rpmname}-ldap
+Suggests:			%{py3rpmname}-oauthlib
+Suggests:			%{py3rpmname}-scramp
+%if 0%{?fedora}%{?el10}
+BuildRequires:		pkgconfig(libproc2)
+%else
+BuildRequires:		pkgconfig(libprocps)
+%endif
+# unfortunately, there are no python prefixed cups packages:
+%if "%{python3}"=="python3"
+BuildRequires:		%{python3}-cups
+%endif
+BuildRequires:		pkgconfig(libsystemd)
+BuildRequires:		checkpolicy
+BuildRequires:		selinux-policy-devel
+BuildRequires:		pam-devel
+%if ! 0%{?el10}
+#for detecting the path to the Xorg binary (not the wrapper):
+BuildRequires:		xorg-x11-server-Xorg
+%endif
+Requires:			selinux-policy
+Requires(post):		openssl
+%if 0%{update_firewall}
+Requires(post):		firewalld
+%endif
+Requires(post):		systemd
+Requires(post):		systemd-units
+Requires(preun):	systemd-units
+Requires(postun):	systemd-units
+Recommends:			redhat-menus
+Recommends:			gnome-menus
+Recommends:			gnome-icon-theme
+#allows the server to use software opengl:
+Recommends:			mesa-libOSMesa
+%if 0%{?run_tests}
+BuildRequires:		dbus-x11
+BuildRequires:		dbus-tools
+BuildRequires:		tigervnc
+BuildRequires:		xorg-x11-server-Xvfb
+BuildRequires:		xorg-x11-drv-dummy
+BuildRequires:		%{py3rpmname}-pyxdg
+%endif
+Requires(post):		/usr/sbin/semodule, /usr/sbin/semanage, /sbin/restorecon, /sbin/fixfiles
+Requires(postun):	/usr/sbin/semodule, /usr/sbin/semanage, /sbin/restorecon, /sbin/fixfiles
+%description -n %{package_prefix}-server
+This package contains the xpra server.
+
+
+%package -n %{package_prefix}-wayland
+Summary:			xpra wayland support
+Provides:           %{package_prefix}-wayland = %{version}-%{release}
+Requires:			%{package_prefix}-common = %{version}-%{release}
+# used by the `xpra wait-for-wayland` subcommand:
+BuildRequires:		wayland-devel
+Requires:         libwayland-client
+%description -n %{package_prefix}-wayland
+This package contains the base xpra wayland support,
+including the `xpra wait-for-wayland` subcommand.
+
+
+%if 0%{?wayland}
+%package -n %{package_prefix}-server-wayland
+Summary:			xpra wayland server
+Provides:           %{package_prefix}-server-wayland = %{version}-%{release}
+Conflicts:			python3-xpra-server < 6
+Obsoletes:			python3-xpra-server < 6
+Requires:			%{package_prefix}-server = %{version}-%{release}
+Requires:			%{package_prefix}-wayland = %{version}-%{release}
+# the package name differs between Fedora versions, the soname does not:
+Requires:           libwlroots-%{wlroots_version}.so()(64bit)
+BuildRequires:		pkgconfig(wlroots-%{wlroots_version})
+BuildRequires:		wayland-devel
+BuildRequires:      libxkbcommon-devel
+BuildRequires:		wayland-protocols-devel
+BuildRequires:		kernel-headers
+%description -n %{package_prefix}-server-wayland
+This package contains the experimental xpra server using wayland as backend.
+
+%endif
 
 
 %prep
@@ -297,7 +691,7 @@ This package contains the python3 xpra server.
 #if [ "${sha256}" != "ffff" ]; then
 #	echo "invalid checksum for %{SOURCE0}"
 #	exit 1
-#fi 
+#fi
 rm -rf $RPM_BUILD_DIR/xpra-%{version}
 xzcat $RPM_SOURCE_DIR/xpra-%{version}.tar.xz | tar -xf -
 
@@ -308,7 +702,12 @@ xzcat $RPM_SOURCE_DIR/xpra-%{version}.tar.xz | tar -xf -
 pushd xpra-%{version}
 rm -rf build install
 # set pkg_config_path for xpra video libs:
-CFLAGS="%{CFLAGS}" LDFLAGS="%{?LDFLAGS} -Wl,--as-needed" %{__python3} setup.py build \
+export BUILD_TYPE="RPM"
+%if 0%{?wayland}
+export XPRA_WLROOTS_PKG_CONFIG="wlroots-%{wlroots_version}"
+%endif
+CFLAGS="%{CFLAGS}" LDFLAGS="%{?LDFLAGS} -Wl,--as-needed" %{python3} setup.py build \
+	-j %{nthreads} \
 	%{build_args} \
 	--without-printing --without-cuda_kernels
 
@@ -331,9 +730,26 @@ popd
 %install
 rm -rf $RPM_BUILD_ROOT
 pushd xpra-%{version}
-%{__python3} setup.py install \
+export BUILD_TYPE="RPM"
+%if 0%{?wayland}
+export XPRA_WLROOTS_PKG_CONFIG="wlroots-%{wlroots_version}"
+%endif
+%{python3} setup.py install \
 	%{build_args} \
 	--prefix /usr --skip-build --root %{buildroot}
+%if 0%{?fedora}
+#on Fedora, we can have multiple python builds:
+%if "%{python3}"!="python3"
+#the 'xpra' script should always use the default python interpreter,
+#use a prefixed copy for other python3 builds:
+cp %{buildroot}/usr/bin/xpra %{buildroot}/usr/bin/%{package_prefix}
+%endif
+#make sure the shebang is the canonical one,
+#no matter which python3 was used for building the package:
+sed -i '1s=^#!/usr/bin/\(python\|env python\)[0-9.]*=#!/usr/bin/env python3=' %{buildroot}/usr/bin/xpra
+sed -i '1s=^#!/usr/bin/\(python\|env python\)[0-9.]*=#!/usr/bin/env python3=' %{buildroot}/usr/bin/xpra_launcher
+sed -i '1s=^#!/usr/bin/\(python\|env python\)[0-9.]*=#!/usr/bin/env python3=' %{buildroot}/usr/bin/run_scaled
+%endif
 %if 0%{?with_selinux}
 for mod in %{selinux_modules}
 do
@@ -353,112 +769,244 @@ find %{buildroot}%{python3_sitearch}/xpra -name '*.so' -exec chmod 0755 {} \;
 #remove the tests, not meant to be installed in the first place
 #(but I can't get distutils to play nice: I want them built, not installed)
 rm -fr ${RPM_BUILD_ROOT}/%{python3_sitearch}/unittests
+rm -fr ${RPM_BUILD_ROOT}%{python3_sitearch}/UNKNOWN-*.egg-info
 
 
 %clean
 rm -rf $RPM_BUILD_ROOT
 
 %files
+#meta package
 
-%files common
+%files -n %{package_prefix}-client-gnome
+%{_datadir}/gnome-shell/extensions/%{gnome_shell_extension}/COPYING
+%{_datadir}/gnome-shell/extensions/%{gnome_shell_extension}/README.md
+%{_datadir}/gnome-shell/extensions/%{gnome_shell_extension}/extension.js
+%{_datadir}/gnome-shell/extensions/%{gnome_shell_extension}/metadata.json
+
+%files -n xpra-filesystem
 %defattr(-,root,root)
 %{_bindir}/xpra*
 %{_bindir}/run_scaled*
+%{_prefix}/lib/cups/backend/xpraforwarder
+%if ! 0%{?el10}
+%{_docdir}/xpra
+%endif
 %{_datadir}/xpra/README.md
 %{_datadir}/xpra/COPYING
 %{_datadir}/xpra/icons
+%{_datadir}/xpra/css
+%{_datadir}/xpra/images
+%{_datadir}/xpra/locales
 %{_datadir}/xpra/*.wav
-%if %{with_cuda}
-%{_datadir}/xpra/cuda
-%endif
 %{_datadir}/man/man1/xpra*.1*
 %{_datadir}/man/man1/run_scaled.1*
-%{_docdir}/xpra
 %{_datadir}/metainfo/xpra.appdata.xml
+%{_datadir}/bash-completion/completions/xpra
 %{_datadir}/icons/xpra.png
+%{_datadir}/icons/xpra-large.png
 %{_datadir}/icons/xpra-mdns.png
 %{_datadir}/icons/xpra-shadow.png
 %dir %{_sysconfdir}/xpra
+%config(noreplace) %{_sysconfdir}/sysconfig/xpra
+%config %{_prefix}/lib/tmpfiles.d/xpra.conf
+%config %{_prefix}/lib/sysusers.d/xpra.conf
+%config %{_sysconfdir}/pam.d/xpra
+# the xpra config:
 %config %{_sysconfdir}/xpra/xpra.conf
 %config %{_sysconfdir}/xpra/conf.d/05_features.conf
 %config %{_sysconfdir}/xpra/conf.d/10_network.conf
 %config %{_sysconfdir}/xpra/conf.d/12_ssl.conf
 %config %{_sysconfdir}/xpra/conf.d/15_file_transfers.conf
 %config %{_sysconfdir}/xpra/conf.d/16_printing.conf
-%config %{_sysconfdir}/xpra/conf.d/20_sound.conf
+%config %{_sysconfdir}/xpra/conf.d/20_audio.conf
 %config %{_sysconfdir}/xpra/conf.d/30_picture.conf
 %config %{_sysconfdir}/xpra/conf.d/35_webcam.conf
-
-%files common-client
 %config %{_sysconfdir}/xpra/conf.d/40_client.conf
 %config %{_sysconfdir}/xpra/conf.d/42_client_keyboard.conf
+%config %{_sysconfdir}/xpra/conf.d/50_server_network.conf
+%config %{_sysconfdir}/xpra/conf.d/55_server_x11.conf
+%config %{_sysconfdir}/xpra/conf.d/60_server.conf
+%config %{_sysconfdir}/xpra/conf.d/65_proxy.conf
+%if 0%{?nvidia_codecs}
+%config(noreplace) %{_sysconfdir}/xpra/cuda.conf
+%config(noreplace) %{_sysconfdir}/xpra/*.keys
+%endif
+%config(noreplace) %{_sysconfdir}/X11/xorg.conf.d/90-xpra-virtual.conf
+%config(noreplace) %{_sysconfdir}/xpra/xorg.conf
+%config(noreplace) %{_sysconfdir}/xpra/xorg-uinput.conf
+%config %{_sysconfdir}/xpra/content-type/*
+%config %{_sysconfdir}/xpra/content-categories/*
+%config %{_sysconfdir}/xpra/content-parent/*
+%config %{_sysconfdir}/xpra/http-headers/*
+%if 0%{?with_selinux}
+%{_datadir}/selinux/*/*.pp
+%endif
+%if !0%{?el10}
+%{_libdir}/wireshark/*
+%endif
+
+%files -n %{package_prefix}-common
+%if 0%{?fedora}
+%if "%{python3}"!="python3"
+%{_bindir}/%{package_prefix}
+%endif
+%endif
+%{python3_sitearch}/xpra/auth/
+%{python3_sitearch}/xpra/challenge/
+%{python3_sitearch}/xpra/config/
+%{python3_sitearch}/xpra/buffers/
+%{python3_sitearch}/xpra/clipboard/
+%{python3_sitearch}/xpra/gstreamer/
+%{python3_sitearch}/xpra/notification/
+%{python3_sitearch}/xpra/codecs/argb/
+%{python3_sitearch}/xpra/codecs/dmabuf/
+%{python3_sitearch}/xpra/codecs/pillow/
+%{python3_sitearch}/xpra/util/
+%{python3_sitearch}/xpra/cyshared.*
+%pycached %{python3_sitearch}/xpra/*.py
+%pycached %{python3_sitearch}/xpra/codecs/__init__.py
+%pycached %{python3_sitearch}/xpra/codecs/checks.py
+%pycached %{python3_sitearch}/xpra/codecs/constants.py
+%pycached %{python3_sitearch}/xpra/codecs/debug.py
+%pycached %{python3_sitearch}/xpra/codecs/icon_util.py
+%pycached %{python3_sitearch}/xpra/codecs/image.py
+%pycached %{python3_sitearch}/xpra/codecs/image_type.py
+%pycached %{python3_sitearch}/xpra/codecs/loader.py
+%pycached %{python3_sitearch}/xpra/codecs/rgb_transform.py
+%pycached %{python3_sitearch}/xpra/codecs/protocols.py
+%pycached %{python3_sitearch}/xpra/codecs/screenshot.py
+%pycached %{python3_sitearch}/xpra/codecs/video.py
+%pycached %{python3_sitearch}/xpra/codecs/vacommon.py
+%{python3_sitearch}/xpra/cairo/
+%{python3_sitearch}/xpra/dbus/
+%{python3_sitearch}/xpra/gtk/
+%{python3_sitearch}/xpra/keyboard/
+%{python3_sitearch}/xpra/net/
+%{python3_sitearch}/xpra/opengl/
+%{python3_sitearch}/xpra/platform/
+%{python3_sitearch}/xpra/seccomp/
+%{python3_sitearch}/xpra/scripts/
+%{python3_sitearch}/xpra/pointer/
+%{python3_sitearch}/xpra/webcam/
+%{python3_sitearch}/xpra-*.egg-info
+
+%files -n %{package_prefix}-x11
+%{python3_sitearch}/xpra/x11/
+
+%files -n %{package_prefix}-codecs
+%{python3_sitearch}/xpra/codecs/csc_cython
+%{python3_sitearch}/xpra/codecs/aom
+%{python3_sitearch}/xpra/codecs/drm
+#/xpra/codecs/evdi
+%{python3_sitearch}/xpra/codecs/jpeg
+%{python3_sitearch}/xpra/codecs/jph
+%{python3_sitearch}/xpra/codecs/libyuv
+%{python3_sitearch}/xpra/codecs/pipewire
+%{python3_sitearch}/xpra/codecs/v4l2
+%if ! 0%{?el8}
+%{python3_sitearch}/xpra/codecs/dav1d
+%ifnarch aarch64 %{riscv}
+%{python3_sitearch}/xpra/codecs/vpl
+%endif
+%{python3_sitearch}/xpra/codecs/libva
+%endif
+%{python3_sitearch}/xpra/codecs/vpx
+%{python3_sitearch}/xpra/codecs/webp
+%{python3_sitearch}/xpra/codecs/remote
+%ifnarch %{riscv}
+%{python3_sitearch}/xpra/codecs/openh264
+%endif
+%pycached %{python3_sitearch}/xpra/codecs/h264_util.py
+
+%files -n %{package_prefix}-codecs-extras
+%ifnarch %{riscv}
+%if ! 0%{?el10}
+%{python3_sitearch}/xpra/codecs/x26?
+%{python3_sitearch}/xpra/codecs/avif
+%endif
+%endif
+%if 0%{?fedora}
+%{python3_sitearch}/xpra/codecs/de265
+%endif
+%if 0%{amf_codecs}
+%{python3_sitearch}/xpra/codecs/amf
+%endif
+%{python3_sitearch}/xpra/codecs/pytorch
+
+%if 0%{amf_codecs}
+%files -n %{package_prefix}-codecs-amd
+%{python3_sitearch}/xpra/codecs/amf
+%endif
+
+%if 0%{?nvidia_codecs}
+%files -n %{package_prefix}-codecs-nvidia
+%{_datadir}/xpra/cuda
+%{python3_sitearch}/xpra/codecs/nvidia
+%endif
+
+%files -n %{package_prefix}-audio
+%{python3_sitearch}/xpra/audio/
+
+%files -n %{package_prefix}-audio-server
+%config %{_sysconfdir}/xpra/pulse/*
+
+%files -n %{package_prefix}-client
+%{python3_sitearch}/xpra/client/base/
+%pycached %{python3_sitearch}/xpra/client/__init__.py
+
+%if 0%{?pyqt6}
+%files -n %{package_prefix}-client-qt6
+%{python3_sitearch}/xpra/client/qt6/
+%endif
+
+%if 0%{?pyglet}
+%files -n %{package_prefix}-client-pyglet
+%{python3_sitearch}/xpra/client/pyglet/
+%endif
+
+%files -n %{package_prefix}-client-tk
+%{python3_sitearch}/xpra/client/tk/
+
+%files -n %{package_prefix}-client-terminal
+%{python3_sitearch}/xpra/client/terminal/
+
+%files -n %{package_prefix}-client-gtk3
+%{python3_sitearch}/xpra/client/gui/
+%{python3_sitearch}/xpra/client/gtk3/
+%{python3_sitearch}/xpra/client/subsystem/
+%{_libexecdir}/xpra/xpra_signal_listener
 %{_datadir}/applications/xpra-launcher.desktop
 %{_datadir}/applications/xpra-gui.desktop
 %{_datadir}/applications/xpra.desktop
 %{_datadir}/mime/packages/application-x-xpraconfig.xml
+%{_datadir}/xpra/autostart.desktop
 
-%files common-server
+%files -n %{package_prefix}-server
+%{python3_sitearch}/xpra/server
+%{python3_sitearch}/xpra/uinput/
 %{_sysconfdir}/dbus-1/system.d/xpra.conf
-%{_bindir}/xpra_udev_product_version
 /lib/systemd/system/xpra.service
 /lib/systemd/system/xpra.socket
-%{_prefix}/lib/cups/backend/xpraforwarder
+/lib/systemd/system/xpra-encoder.service
+/lib/systemd/system/xpra-encoder.socket
 %{_prefix}/lib/udev/rules.d/71-xpra-virtual-pointer.rules
-%{_datadir}/xpra/css
 %{_datadir}/applications/xpra-shadow.desktop
 %{_libexecdir}/xpra/xdg-open
 %{_libexecdir}/xpra/gnome-open
 %{_libexecdir}/xpra/gvfs-open
 %{_libexecdir}/xpra/auth_dialog
-%config(noreplace) %{_sysconfdir}/sysconfig/xpra
-%config %{_prefix}/lib/tmpfiles.d/xpra.conf
-%config %{_prefix}/lib/sysusers.d/xpra.conf
-%config %{_sysconfdir}/pam.d/xpra
-%config(noreplace) %{_sysconfdir}/X11/xorg.conf.d/90-xpra-virtual.conf
-%config(noreplace) %{_sysconfdir}/xpra/xorg.conf
-%config(noreplace) %{_sysconfdir}/xpra/xorg-uinput.conf
-%if %{with_cuda}
-%config(noreplace) %{_sysconfdir}/xpra/cuda.conf
-%config(noreplace) %{_sysconfdir}/xpra/*.keys
+%{_libexecdir}/xpra/xpra*
+%{_libexecdir}/xpra/daemonizer
+
+%files -n %{package_prefix}-wayland
+%pycached %{python3_sitearch}/xpra/wayland/__init__.py
+%{python3_sitearch}/xpra/wayland/client/
+
+%if 0%{?wayland}
+%files -n %{package_prefix}-server-wayland
+%{python3_sitearch}/xpra/wayland/server/
 %endif
-%config %{_sysconfdir}/xpra/conf.d/50_server_network.conf
-%config %{_sysconfdir}/xpra/conf.d/55_server_x11.conf
-%config %{_sysconfdir}/xpra/conf.d/60_server.conf
-%config %{_sysconfdir}/xpra/conf.d/65_proxy.conf
-%config %{_sysconfdir}/xpra/content-type/*
-%config %{_sysconfdir}/xpra/content-categories/*
-%config %{_sysconfdir}/xpra/http-headers/*
-%if 0%{?with_selinux}
-%{_datadir}/selinux/*/*.pp
-%endif
-
-%files -n python3-xpra
-%{python3_sitearch}/xpra/__pycache__
-%{python3_sitearch}/xpra/buffers
-%{python3_sitearch}/xpra/clipboard
-%{python3_sitearch}/xpra/notifications
-%{python3_sitearch}/xpra/codecs
-%{python3_sitearch}/xpra/dbus
-%{python3_sitearch}/xpra/gtk_common
-%{python3_sitearch}/xpra/keyboard
-%{python3_sitearch}/xpra/net
-%{python3_sitearch}/xpra/platform
-%{python3_sitearch}/xpra/scripts
-%{python3_sitearch}/xpra/sound
-%{python3_sitearch}/xpra/x11
-%{python3_sitearch}/xpra/monotonic_time.*.so
-%{python3_sitearch}/xpra/rectangle.*.so
-%{python3_sitearch}/xpra/*.py*
-%{python3_sitearch}/xpra-*.egg-info
-
-%files -n python3-xpra-audio
-%{python3_sitearch}/xpra/sound
-
-%files -n python3-xpra-client
-%{python3_sitearch}/xpra/client
-
-%files -n python3-xpra-server
-%{python3_sitearch}/xpra/server
 
 %check
 /usr/bin/desktop-file-validate %{buildroot}%{_datadir}/applications/xpra-launcher.desktop
@@ -483,29 +1031,48 @@ XPRA_COMMAND="${XPRA_COMMAND}" \
 XPRA_CONF_DIR="${XPRA_CONF_DIR}" \
 XPRA_TEST_COVERAGE=0 \
 GDK_BACKEND=x11 \
-%{__python3} ./unit/run.py
+%{python3} ./unit/run.py
 popd
 popd
 %endif
 
 
-%post common-server
-%if 0%{?fedora}%{?el8}
+%post -n xpra-filesystem
+/bin/chmod 700 /usr/lib/cups/backend/xpraforwarder
+%if 0%{?with_selinux}
+restorecon -R /usr/lib/cups/backend/xpraforwarder || :
+%endif
 %tmpfiles_create xpra.conf
-#fedora can use sysusers.d instead
 %sysusers_create xpra.conf
+%if 0%{?with_selinux}
+for mod in %{selinux_modules}
+do
+	for selinuxvariant in %{selinux_variants}
+	do
+	  /usr/sbin/semodule -s ${selinuxvariant} -i \
+	    %{_datadir}/selinux/${selinuxvariant}/${mod}.pp &> /dev/null || :
+	done
+done
+# the 'xpra' module used to be called 'xpra_socketactivation',
+# remove it after installing the new one, which declares the same types:
+# (this can be removed once the packages from before 2026-01 are no longer in use, ie: in 2027)
+for selinuxvariant in %{selinux_variants}
+do
+	/usr/sbin/semodule -s ${selinuxvariant} -r xpra_socketactivation &> /dev/null || :
+done
+semanage port -a -t xpra_port_t -p tcp 14500 2>&1 | grep -v "already defined" || :
+restorecon -R /etc/xpra /usr/lib/systemd/system/xpra* /usr/bin/xpra* || :
+restorecon -R /run/xpra /run/user/*/xpra 2> /dev/null || :
 %endif
-if [ ! -e "/etc/xpra/ssl-cert.pem" ]; then
-	umask=`umask`
-	umask 077
-	openssl req -new -newkey rsa:4096 -days 3650 -nodes -x509 \
-		-subj "/C=US/ST=Denial/L=Springfield/O=Dis/CN=localhost" \
-		-keyout "/etc/xpra/key.pem" -out "/etc/xpra/cert.pem" 2> /dev/null
-	cat "/etc/xpra/key.pem" "/etc/xpra/cert.pem" > "/etc/xpra/ssl-cert.pem"
-	umask $umask
-	chmod 644 /etc/xpra/cert.pem
-fi
+
+%post -n %{package_prefix}-server
+%{python3} /usr/bin/xpra setup-ssl > /dev/null
+%{python3} /usr/bin/xpra menu-cache > /dev/null || :
+# if the firewall config does not exist,
+# don't bother trying to update the firewall
+# this happens in container setups
 %if 0%{update_firewall}
+if [ -e "/etc/sysconfig/system-config-firewall" ]; then
 ZONE=`firewall-offline-cmd --get-default-zone 2> /dev/null`
 if [ ! -z "${ZONE}" ]; then
 	set +e
@@ -518,24 +1085,21 @@ if [ ! -z "${ZONE}" ]; then
 			firewall-offline-cmd --add-port=14500/tcp | grep -v "^success"
 		fi
 	fi
+	firewall-cmd --zone=${ZONE}	--list-ports | grep "14500/udp" >> /dev/null 2>&1
+	if [ $? != "0" ]; then
+		firewall-cmd --zone=${ZONE} --add-port=14500/udp --permanent >> /dev/null 2>&1
+		if [ $? == "0" ]; then
+			firewall-cmd --reload | grep -v "^success"
+		else
+			firewall-offline-cmd --add-port=14500/udp | grep -v "^success"
+		fi
+	fi
 	set -e
 fi
+fi
 %endif
-/bin/chmod 700 /usr/lib/cups/backend/xpraforwarder
-%if 0%{?with_selinux}
-for mod in %{selinux_modules}
-do
-	for selinuxvariant in %{selinux_variants}
-	do
-	  /usr/sbin/semodule -s ${selinuxvariant} -i \
-	    %{_datadir}/selinux/${selinuxvariant}/${mod}.pp &> /dev/null || :
-	done
-done
-semanage port -a -t xpra_port_t -p tcp 14500 2>&1 | grep -v "already defined" || :
-restorecon -R /etc/xpra /usr/lib/systemd/system/xpra* /usr/bin/xpra* || :
-restorecon -R /run/xpra* /run/user/*/xpra 2> /dev/null || :
-restorecon -R /usr/lib/cups/backend/xpraforwarder || :
-%endif
+# if systemd is not running, skip socket / udev / dbus:
+if [ -e "/run/systemd/system" ]; then
 /bin/systemctl daemon-reload >/dev/null 2>&1 || :
 if [ $1 -eq 1 ]; then
 	/bin/systemctl enable xpra.socket >/dev/null 2>&1 || :
@@ -549,13 +1113,9 @@ if [ -e "/bin/udevadm" ]; then
 fi
 #reload dbus to get our new policy:
 systemctl reload dbus
+fi
 
-%post common-client
-/usr/bin/update-mime-database &> /dev/null || :
-/usr/bin/update-desktop-database &> /dev/null || :
-/bin/touch --no-create %{_datadir}/icons/hicolor &>/dev/null || :
-
-%preun common-server
+%preun -n %{package_prefix}-server
 if [ $1 -eq 0 ] ; then
 	/bin/systemctl daemon-reload >/dev/null 2>&1 || :
 	/bin/systemctl disable xpra.service > /dev/null 2>&1 || :
@@ -564,7 +1124,7 @@ if [ $1 -eq 0 ] ; then
 	/bin/systemctl stop xpra.socket > /dev/null 2>&1 || :
 fi
 
-%postun common-server
+%postun -n %{package_prefix}-server
 /bin/systemctl daemon-reload >/dev/null 2>&1 || :
 %if 0%{update_firewall}
 if [ $1 -eq 0 ]; then
@@ -581,6 +1141,8 @@ if [ $1 -eq 0 ]; then
 	fi
 fi
 %endif
+
+%preun -n xpra-filesystem
 %if 0%{?with_selinux}
 if [ $1 -eq 0 ] ; then
 	semanage port -d -p tcp 14500
@@ -594,19 +1156,580 @@ if [ $1 -eq 0 ] ; then
 fi
 %endif
 
-%postun common-client
+%post -n %{package_prefix}-client
 /usr/bin/update-mime-database &> /dev/null || :
+
+%postun -n %{package_prefix}-client
+/usr/bin/update-mime-database &> /dev/null || :
+
+%post -n %{package_prefix}-client-gtk3
+/usr/bin/update-desktop-database &> /dev/null || :
+/bin/touch --no-create %{_datadir}/icons/hicolor &>/dev/null || :
+
+%post -n %{package_prefix}-client-gnome
+#try to enable it for active users:
+for uid in `ls /run/user/`; do
+    if [ "$uid" == "0" ]; then
+        continue
+    fi
+    BUS="/run/user/$uid/bus"
+    if [ -S "${BUS}" ]; then
+%if 0%{?el8}
+sudo -i -u "#$uid" DBUS_SESSION_BUS_ADDRESS="unix:path=$BUS" gnome-shell-extension-tool -e TopIcons@phocean.net  &>/dev/null || :
+sudo -i -u "#$uid" DBUS_SESSION_BUS_ADDRESS="unix:path=$BUS" gnome-shell-extension-tool -e %{gnome_shell_extension}  &>/dev/null || :
+%else
+sudo -i -u "#$uid" DBUS_SESSION_BUS_ADDRESS="unix:path=$BUS" gnome-extensions enable appindicatorsupport@rgcjonas.gmail.com  &>/dev/null || :
+sudo -i -u "#$uid" DBUS_SESSION_BUS_ADDRESS="unix:path=$BUS" gnome-extensions enable %{gnome_shell_extension}  &>/dev/null || :
+%endif
+    fi
+done
+
+%posttrans -n %{package_prefix}-client-gtk3
+/usr/bin/gtk-update-icon-cache %{_datadir}/icons/hicolor &>/dev/null || :
+
+%postun -n %{package_prefix}-client-gtk3
 /usr/bin/update-desktop-database &> /dev/null || :
 if [ $1 -eq 0 ] ; then
 	/bin/touch --no-create %{_datadir}/icons/hicolor &>/dev/null
 	/usr/bin/gtk-update-icon-cache %{_datadir}/icons/hicolor &>/dev/null || :
 fi
 
-%posttrans common
-/usr/bin/gtk-update-icon-cache %{_datadir}/icons/hicolor &>/dev/null || :
-
 
 %changelog
+* Fri Oct 16 2026 Antoine Martin <antoine@xpra.org> 8.0-10
+- TODO
+* Fri Oct 16 2026 Antoine Martin <antoine@xpra.org> 7.0-10
+- 🔧 Platforms, build and packaging:
+   new macOS event API
+   new macOS screen capture backend
+   setup scripts for pycuda
+   automatic RPM package scripts
+   MS Windows session lock prevented OpenGL acceleration
+   MS Windows OpenGL module
+   stable, native MS Windows client backend
+   new kitty terminal rendering backend
+   macOS notarization
+   podman pods: `xpra-apps`, AlmaLinux and RockyLinux
+   podman 'secure' pod, seccomp and landlock in containers
+   openh264 as a private library
+- 🖧 Network:
+   zero copy network reception
+   optional AsyncSSH client backend
+   proxy registration
+   automatic session proxying
+   simplified mDNS for multiple addresses
+   use `TCP_INFO` to drive batch delay
+   `asyncio` loop exit fix
+   longer session connection timeout for ssh sessions
+   serialized SSL socket access
+   `ProxyJump` support with paramiko ssh backend
+   support remote UNC named-pipe URLs
+   much improved RFB support
+   prefixed packets
+   document current protocol
+   protocol versioning
+   easier `vsock` connections, endpoints exposed via mDNS
+   attach to sessions by name
+   `attach-urls` option
+   start sessions via ssh to ssh
+   paramiko ssh agent forwarding handler
+   basic RDP handling
+- 🛡️ Security:
+   `seccomp` hardening
+   `landlock` support
+   process level protections: prevent ptrace / core dumps
+   honour encodings restrictions in all subsystems
+   codec hardening
+   http digest authentication
+   `scram` authentication
+   http origin validation
+   rate-limit authentication requests
+   mmap tightening
+   `OAuth` authentication
+   `notify` authentication
+   macOS and MS Windows process hardening
+   file transfer hardening
+- 🌈 Encodings:
+   explicit image wrapper locking
+   `zstd` stream compression
+   `oneVPL` codecs
+   `libde265` encoder
+   `libva` encoder and decoder
+   `openjph` codecs
+   macOS `VideoToolbox` encoder and decoder
+   MSWindows `MediaFoundation` encoder
+   MS Windows `DXGI` screen capture
+   `AMF` encoder tuning
+   native MS Windows DirectShow webcam backend
+   native macOS CoreMedia webcam backend
+   `YUV422` support with `vp9`
+   tune encoders using window content-type
+   colorspace synchronization in video bitstream
+   paint YUV420P10
+   convert SVG icons to PNG
+   remove GStreamer video codecs
+   `dav1d` AV1 decoder, including 10-bit
+   10-bit support for `aom` and `vp9`
+   `openh264` threading and quality / speed tuning
+   re-enable `scroll` encoding
+   match more x264 tunes to content-types
+   lossless grayscale `avif`
+   remove opencv webcam backend
+- NVENC / CUDA:
+   arm64 support on MSWindows
+   `nvdec` `h264` video decoding
+   split colorspace selection from encoder
+   suspend + resume handling
+   remove deprecated presets
+   NV12 box scaling filter
+- 📋 Clipboard:
+   rate limiting
+   send multiple formats per message
+   loop detection
+   macOS and MS Windows clients `PRIMARY` synchronization
+   avoid unnecessary macOS JPEG targets and safely convert transparent clipboard images
+   support for URIs on MS Windows
+   macOS support for more images, PDF, etc
+   WebP, BMP, RTF and structured UTF-8 formats
+   `CF_HTML` support on MS Windows
+- 🔊 Audio:
+   available signal
+   keepalive
+   `audio-sink=pipewire`
+   sink and device options in system tray, saved
+   follow changes to the system audio device on macOS
+   use loopback for MS Windows shadow server audio capture
+- *️⃣ Keyboard:
+   untranslated keyboard
+   keymap handling improvements and on-demand keysym mapping
+   correct MS Windows keyboard layout mapping
+   MS Windows native client: keyboard shortcuts, system menu, grabs, dark title bar
+   tray menu entries for key combinations intercepted locally
+- Wayland:
+   `dmabuf` image wrapper and GPU support for applications
+   scaled subsurfaces
+   per-window and per-monitor colourspace metadata
+   Wayland clients can capture the outputs
+   `wlroots` 0.20 support
+   proper cursor support
+   install the client's keymap, including every client's layout
+   expose content types, opaque regions and client PIDs
+   normalized scroll events
+   popups follow their parent when it is repositioned
+   bell forwarding via `xdg-system-bell`
+   window shapes
+   frame callback pacing, video encodings for opaque buffers
+   native clipboard support
+   automatic display assignment, GTK-free Wayland servers
+   `xpra-server-wayland` packages for Ubuntu Resolute and Debian Sid, package split
+- ✨ Features:
+   `sharing=combine`: give each client its own area of the virtual display
+   `sharing=sync` and focus synchronization
+   `expand` server for MS Windows
+   virtual monitors for MS Windows shadow servers
+   `shadow-device` using parsec virtual displays
+   attention request forwarding
+   `gsettings` synchronization
+   native `pipewire` frame capture
+   synchronize window stacking order
+   better VNC client support including rate control
+   basic bash shell completion
+   localized menus and dialogs
+   fully modular subsystems, also for client
+   GTK-free shadow servers
+   monitor relative coordinates
+   per-client readonly sessions
+   `dbus=wait` and `dbus=keep` options
+   replace dbus notifications
+   `mmap` option accepts a list of paths
+   `_GTK_WORKAREAS`
+   full size cursors on MS Windows
+   macOS shadow cursor, RFB cursor
+- Fixes:
+   avoid repeated pointer position updates when the pointer is unchanged
+   prevent stale focus and mapped state after server-requested minimization
+   ordered `conf.d` files
+   do not map new windows whilst the MS Windows client session is locked
+   macOS global menu no longer causes sticky refresh issues
+- Testing:
+   client-server "loopback" tests
+   improved test coverage
+   codec benchmarks and signal-to-noise tests
+   container smoke tests
+   client pixel and window integration tests
+   Wayland client integration tests
+   stricter type annotations
+
+* Wed May 06 2026 Antoine Martin <antoine@xpra.org> 6.5-10
+- Platforms, build and packaging:
+   use `wasapi2` on MS Windows
+   support for Linux Mint in install scripts
+   fix cursor scaling on MS Windows
+   macOS notarization preparation
+   PoC native MS Windows client backend
+   add `printing` build option on MS Windows
+   `ArchLinux` setup support
+   remove `libspng` codecs
+- Network:
+   re-enable `ssl-protocol=TLS_CLIENT` by default
+   per authentication module options
+   re-connect fails for seamless remote ssh start
+   http error pages overrides
+   expose http headers to authentication modules
+   client support for WebTransport connections
+   handle X11 buffered reads without timers
+- OpenGL:
+   Catmull-Rom bicubic scaling shader
+   sigmoid upscaling and anti-ringing upscale shader
+   MS Windows can use OpenGL for opaque-region-covered alpha windows
+   fix `NV12` shader
+   support `YUV420P16` natively
+   faster client startup with `opengl=nocheck`
+- Encodings:
+   `MediaFoundation` hardware video decoder for MS Windows
+   pre-process screen updates with filters (ie: `pytorch`)
+   prefer AV1
+   NVENC supports lossless mode with `hevc`
+- Documentation:
+   network diagnostics
+   subsystems
+- Features:
+   wayland backend
+   memory savings and optimizations
+   wireshark dissector
+   multiple content-types per window
+   faster content-type detection
+   content aware cairo upscaling filter
+   session recording client and replay tool
+   asynchronous initialization
+   more specific content types
+   notification forwarding fixes and improvements
+   fido2 authentication module
+   support `image/png` with Gtk clipboard backend (Wayland)
+   monitor geometry syncing tools
+   snap window resize to increment grid
+   support free-threaded builds
+   better unit test coverage
+   `xpra top` GUI
+- Webcam:
+   window mode
+   libcamera backend
+- Cosmetic:
+   honour MS Windows dark / light theme
+   session info graph labels for HiDPI displays
+   window encoders details in session info
+
+* Sun Sep 14 2025 Antoine Martin <antoine@xpra.org> 6.4-10
+- Platforms, build and packaging:
+   major modularization
+   Gtk-free server
+   MacOS seamless X11 server
+   faster unit tests
+   memory aligned allocations on MS Windows
+   faster cython bindings, common utility module
+   pulseaudio for containers
+   remove `python-avahi` mDNS backend
+   deprecate legacy features
+- Encodings:
+   nvenc AV1 encoder
+   aom AV1 decoder
+   handle 8-bit pixel depth with mmap transfers
+   convert JpegXL background images for the html5 client
+   encoder server redundancy
+- Features:
+   emulate middle click button
+   make per-window menu more easily accessible
+   record correct pid for daemonized processes
+   configurable window grouping
+   blend window border with OpenGL backend
+   easier debug logging and toggle
+- Network:
+   stronger packet data types
+   honour `IdentityFile` and `IdentitiesOnly` in ssh configs
+   ssh host key verification for non-standard ports
+- Configuration:
+   configure refresh rate
+   `fakescreenfps` when supported
+
+* Tue Mar 04 2025 Antoine Martin <antoine@xpra.org> 6.3-10
+- Platforms, build and packaging:
+   rewritten MS Windows build script
+   `RHEL` 10 and clones
+   `weston` + `Xwayland` option for `xvfb`
+   per-branch version check
+   test tk client
+   test pyglet client
+   remove copyright end years
+- Configuration:
+   `xvfb` aliases
+   configure `xvfb` dialog
+   easily modify settings
+- Encodings:
+   AMD AMF encoder
+   encoder server
+   avoid subsampling in lossless mode
+- Features:
+   server power events
+   ibus keyboard layouts
+   specify refresh rate range
+   save selection in run dialog
+   `OpenGL` `YUVA` support for `jpeg` with alpha
+- Network:
+   bi-directional `mmap`
+   `hyperv` connections
+   `nginx` proxy documentation
+   `http-header` authentication module
+   option for trusting connections
+   reusable authentication modules
+   reusable control commands
+   validate quic headers
+   `AES` fixes
+- Improvements:
+   skip unused slow imports
+   avoid loading `numpy` unnecessarily
+   generic modules
+
+* Wed Oct 09 2024 Antoine Martin <antoine@xpra.org> 6.2-10
+- Platforms, build and packaging:
+   pycuda for Fedora 41
+   move `opengl` module to top level
+   re-enable cython csc module
+- Fixes:
+   AES padding
+- Features:
+   PoC PyQt6 client
+   `minimal` command line switch
+   option to completely disable all of GStreamer
+   strongly enforce disabled subsystems
+   watch for start menu file changes reliably, on all platforms
+   improve transient and permanent hardware codec failures differently
+   continue to remove GTK
+   guess initial server display resolution
+- Network:
+   multi-processing proxy server with SSL
+   more control commands for proxy instances
+   inline more data in network packets
+   SSL setup made easy
+
+* Thu Jul 18 2024 Antoine Martin <antoine@xpra.org> 6.1-10
+- Platforms, build and packaging:
+   RHEL 10 builds
+   make it easier to setup a development environment and to install the repositories
+- Encodings:
+   faster scaling of subsampled images without OpenGL
+   zero-copy drawing without OpenGL
+   scale YUV before converting to RGB
+   full range video compression
+   GPU checks from a containerized environment
+   colorspace fixes
+- Network:
+   WebTransport server
+   QUIC fast-open
+- Features:
+   handle display scaling correctly on more platforms
+   use native file chooser on some platforms
+   support custom window grouping
+   optional username verification for authentication modules
+   resize virtual display to a specific resolution only
+   filter environment exposed to xvfb subcommand
+- Cosmetic:
+   many type hints added
+   linter warnings fixed
+
+
+* Thu Apr 25 2024 Antoine Martin <antoine@xpra.org> 6.0-10
+- Platforms, build and packaging:
+   require and take advantage of Python 3.10+
+   cythonize everything and build test on git push
+   workaround for distributions incompatible with CUDA
+   add `xpra-client-gnome` package
+   use the system provided xxHash library
+   riscv64 builds
+   PEP 517: pyproject.toml
+- Features:
+   OpenGL core profile
+   `xpra configure` tool
+   faster `mmap`
+   make it easier to disable almost everything
+   remove legacy compatibility
+   try harder to locate the correct xauth file
+   honour MacOS backing scale factor with OpenGL
+   workspace support for MS Windows 10
+   readonly memoryviews
+- Network:
+   abstract sockets
+   wait for local server sockets to become available
+   enable websocket upgrades without the html5 client
+   update ssh agent to active user
+   use libnm to access network information
+   ssl auto upgrade
+   honour `/etc/ssh/ssh_config`
+   `xpra list-clients`
+- Cosmetic:
+   silence warnings: #4023, #2177, #3988, #4028
+   easier call tracing
+   PEP 8: code style
+- Documentation:
+   ivshmem
+   subsystems
+   authentication handlers
+   record some SBOM data
+
+* Sat Aug 19 2023 Antoine Martin <antoine@xpra.org> 5.0-10
+- Major improvements:
+   QUIC transport
+   split packaging
+   freedesktop screencast / remotedesktop
+   ease of use: easier basic commands, open html5 client, disable all audio features
+- Platforms, build and packaging:
+   Python 3.12 installations
+   replace Python2 builds
+   LTS feature deprecation
+   stricter type checks
+   more MacOS workarounds
+- Server:
+   try harder to find a valid menu prefix
+   exit with windows
+   side buttons with MS Windows shadow servers
+   mirror client monitor layout
+   side buttons with MS Windows shadow servers
+- Client:
+   allow keyboard shortcuts in readonly mode
+   show decoder statistics
+   keyboard layout switching shortcut
+   layout switching detection for MS Windows
+   mirror mouse cursor when sharing
+- Minor:
+   generic exec authentication module
+   audio `removesilence`
+   make pulseaudio real-time and high-priority scheduling modes configurable
+   use urrlib for parsing
+   GTK removal progress
+   documentation updates and fixes: broken links, typos
+- Network:
+   smaller handshake packet
+   SSL auto-upgrade
+   better IPv6
+   new packet format
+   ssh agent forwarding automatic switching when sharing
+   use libnm to query network devices
+   exclude more user data by default
+- Encodings:
+   use intra refresh
+   `stream` encoding for desktop mode
+   GStreamer codecs
+
+* Sat Oct 01 2022 Antoine Martin <antoine@xpra.org> 4.4-10
+- Platforms, build and packaging:
+   Native LZ4 bindings
+   Safer native brotli bindings
+   Native qrencode bindings
+   openSUSE build tweaks, Fedora 37, Oracle Linux / Rocky Linux / Alma Linux / CentOS Stream : 8 and 9
+   Debian finally moved to `libexec`
+   MS Windows taskbar integration
+   SSH server support on MS Windows, including starting shadow sessions
+- Server:
+   Configurable vertical refresh rate
+   Virtual Monitors
+   Multi-monitor desktop mode
+   Expand an existing desktop
+   Exit with windows
+   Full shadow keyboard mapping
+   xwait subcommand
+   guess content-type from parent pid
+   cups print backend status report
+   Override sockets on upgrade
+   Allow additional options to X server invocation
+   Control commands for modifying command environment and read only flag
+   Start new commands via a proxy server's SSH listener
+- Shadow server:
+   Geometry restrictions
+   Shadow specific applications
+- Client:
+   Automatic keyboard grabs
+   Pointer confinement
+   Faster window initial data
+   Improved DPI detection on MS Windows
+   Show all current keyboard shortcuts
+   Preserve all options when reconnecting
+   Option to accept SSL mismatched host permanently
+   Forward all command line options
+   Smooth scrolling options
+   Per-window scaling - experimental
+   Workaround Wayland startup hangs
+- Security and authentication:
+   Configurable information disclosure
+   Keycloak authentication
+   Capability based authentication
+   Authentication for web server scripts
+   OTP authentication
+   Workaround paramiko `No existing session` error
+- Encodings and latency:
+   Option to cap picture quality
+   Expose scaling quality
+   NVJPEG decoder
+   AVIF encoding
+   selective `scroll` encoding detection
+- Network:
+   SOCKS proxy connection support
+   SSH agent forwarding
+   SSH workarounds for polluted stream premable
+   proxy network performance improvement
+- Misc:
+   easier xpra subcommand invocation
+- Refactoring and preparation for the next LTS release:
+   Feature deprecation
+   Remove "app menus" support
+   Remove ancient complicated code
+   Simplify the build file
+   More robust info handlers
+   Remove scary warnings
+   f-strings
+
+* Wed Dec 08 2021 Antoine Martin <antoine@xpra.org> 4.3-10
+- Platforms, build and packaging:
+   arm64 support #3291, including nvenc and nvjpeg: #3378
+   non-system header builds (eg: conda): #3360
+   fixed MacOS shadow start via ssh: #3343
+   parallel builds: #3255
+   don't ship too may pillow plugins: #3133
+   easier access to documentation: #3015
+   Python 3.10 buffer api compatibility: #3031
+- Misc:
+   make it easier to silence OpenGL validation warnings: #3380
+   don't wait for printers: #3170
+   make it easier to autostart: #3134
+   'clean' subcommand: #3099
+   flexible 'run_scaled' subcommand: #3303
+   more flexible key shortcuts configuration: #3183
+- Encodings and latency:
+   significant latency and performance improvements: #3337
+   spng decoder #3373 and encoder: #3374
+   jpeg with transparency: #3367
+   faster argb module: #3361
+   faster nvjpeg module using CUDA, add transparency: #2984
+   faster xshape scaling: #1226
+   downscale jpeg and webp: #3333
+   disable av-sync for applications without audio: #3351
+   opaque region support: #3317
+   show FPS on client window: #3311
+   nvenc to use the same device context as nvjpeg: #3195
+   nvenc disable unsupported presets: #3136
+- Network:
+   make it easier to use SSL: #3299
+   support more AES modes: GCM, CFB and CTR, #3247
+   forked rencodeplus encoder: #3229
+- Server:
+   shadow specific areas or monitors: #3320
+   faster icon lookup: #3326
+   don't trust _NET_WM_PID: #3251
+   move all sessions to a sub-directory: #3217
+   more reliable server cleanup: #3218
+   better VNC support: #3256
+   more seamless server upgrades: #541
+   source /etc/profile: #3083
+   switch input method to ibus: #2359
+
 * Tue May 18 2021 Antoine Martin <antoine@xpra.org> 4.2-1
 - use pinentry for password prompts and ssh prompts
 - nvjpeg encoder
@@ -1049,39 +2172,39 @@ fi
 - NVENC support for MS Windows shadow servers
 
 * Tue Apr 28 2015 Antoine Martin <antoine@xpra.org> 0.15.0-1
--printer forwarding
--functional HTML5 client
--add session idle timeout switch
--add html command line switch for easily setting up an HTML5 xpra server
--dropped support for Python 2.5 and older, allowing many code cleanups and improvements
--include manual in html format with MS Windows and OSX builds
--add option to control socket permissions (easier setup of containers)
--client log output forwarding to the server
--fixed workarea coordinates detection for MS Windows clients
--improved video region detection and handling
--more complete support for window states (keep above, below, sticky, etc..) and general window manager responsabilities
--allow environment variables passed to children to be specified in the config files
--faster reformatting of window pixels before compression stage
--support multiple delta regions and expire them (better compression)
--allow new child commands to be started on the fly, also from the client's system tray (disabled by default)
--detect mismatch between some codecs and their shared library dependencies
--NVENC SDK support for versions 4 and 5, YUV444 and lossless mode
--libvpx support for vp9 lossless mode, much improved performance tuning
--add support for child commands that do not interfere with "exit-with-children"
--add scaling command line and config file switch for controlling automatic scaling aggressiveness
--sound processing is now done in a separate process (lower latency, and more reliable)
--add more control over sound command line options, so sound can start disabled and still be turned on manually later
--add command line option for selecting the sound source (pulseaudio, alsa, etc)
--show sound bandwidth usage
--better window icon forwarding, especially for non X11 clients
--optimized OpenGL rendering for X11 clients
--handle screen update storms better
--window group-leader support on MS Windows (correct window grouping in the task bar)
--GTK3 port improvements (still work in progress)
--added unit tests which are run automatically during packaging
--more detailed information in xpra info (cursor, CPU, connection, etc)
--more detailed bug report information
--more minimal MS Windows and OSX builds
+- printer forwarding
+- functional HTML5 client
+- add session idle timeout switch
+- add html command line switch for easily setting up an HTML5 xpra server
+- dropped support for Python 2.5 and older, allowing many code cleanups and improvements
+- include manual in html format with MS Windows and OSX builds
+- add option to control socket permissions (easier setup of containers)
+- client log output forwarding to the server
+- fixed workarea coordinates detection for MS Windows clients
+- improved video region detection and handling
+- more complete support for window states (keep above, below, sticky, etc..) and general window manager responsabilities
+- allow environment variables passed to children to be specified in the config files
+- faster reformatting of window pixels before compression stage
+- support multiple delta regions and expire them (better compression)
+- allow new child commands to be started on the fly, also from the client's system tray (disabled by default)
+- detect mismatch between some codecs and their shared library dependencies
+- NVENC SDK support for versions 4 and 5, YUV444 and lossless mode
+- libvpx support for vp9 lossless mode, much improved performance tuning
+- add support for child commands that do not interfere with "exit-with-children"
+- add scaling command line and config file switch for controlling automatic scaling aggressiveness
+- sound processing is now done in a separate process (lower latency, and more reliable)
+- add more control over sound command line options, so sound can start disabled and still be turned on manually later
+- add command line option for selecting the sound source (pulseaudio, alsa, etc)
+- show sound bandwidth usage
+- better window icon forwarding, especially for non X11 clients
+- optimized OpenGL rendering for X11 clients
+- handle screen update storms better
+- window group-leader support on MS Windows (correct window grouping in the task bar)
+- GTK3 port improvements (still work in progress)
+- added unit tests which are run automatically during packaging
+- more detailed information in xpra info (cursor, CPU, connection, etc)
+- more detailed bug report information
+- more minimal MS Windows and OSX builds
 
 * Thu Aug 14 2014 Antoine Martin <antoine@xpra.org> 0.14.0-1
 - support for lzo compression
@@ -1964,7 +3087,7 @@ fi
 - key mappings: try to reset modifier keys as well as regular keys
 - key mappings: apply keymap using Cython code rather than execing xmodmap
 - key mappings: fire change callbacks only once when all the work is done
-- use dbus for tray notifications if available, prefered to pynotify
+- use dbus for tray notifications if available, preferred to pynotify
 - show full version information in about dialog
 
 * Mon Nov 28 2011 Antoine Martin <antoine@xpra.org> 0.0.7.31-1

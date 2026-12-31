@@ -1,0 +1,102 @@
+# This file is part of Xpra.
+# Copyright (C) 2010 Antoine Martin <antoine@xpra.org>
+# Copyright (C) 2008 Nathaniel Smith <njs@pobox.com>
+# Xpra is released under the terms of the GNU GPL v2, or, at your option, any
+# later version. See the file COPYING for details.
+
+from time import monotonic
+from typing import Any
+
+from xpra.net.packet_type import POINTER_DEVICES
+from xpra.util.system import is_Wayland
+from xpra.util.objects import typedict
+from xpra.util.env import envint
+from xpra.client.base.stub import StubClientSubsystem
+from xpra.log import Logger
+
+log = Logger("window", "pointer")
+
+POLL_POINTER = envint("XPRA_POLL_POINTER", 0)
+
+
+class WindowPointer(StubClientSubsystem):
+    __slots__ = ()
+    SLOT_NAMES = (
+        "input_devices", "poll_pointer_position", "poll_pointer_timer", "server_input_devices",
+    )
+
+    def __init__(self):
+        self.server_input_devices = None
+        self.poll_pointer_timer = 0
+        self.poll_pointer_position = -1, -1
+        # XI2 device enumeration (X11-specific): read/written by the `xi2`
+        # subsystem, when composed - see `xpra.client.subsystem.xi2.XI2Client`:
+        self.input_devices = ""
+
+    def init(self, opts) -> None:
+        self.input_devices = opts.input_devices
+
+    def cleanup(self) -> None:
+        log("WindowClient.cleanup()")
+        # the protocol has been closed, it is now safe to close all the windows:
+        # (cleaner and needed when we run embedded in the client launcher)
+        self.cancel_poll_pointer_timer()
+        log("WindowClient.cleanup() done")
+
+    def parse_server_capabilities(self, c: typedict) -> bool:
+        self.server_input_devices = c.strget("input-devices")
+        if POLL_POINTER:
+            if is_Wayland():
+                log.warn("Warning: pointer polling is unlikely to work under Wayland")
+                log.warn(" and may cause problems")
+            self.poll_pointer_timer = self.timeout_add(POLL_POINTER, self.poll_pointer)
+        return True
+
+    def cancel_poll_pointer_timer(self) -> None:
+        if ppt := self.poll_pointer_timer:
+            self.poll_pointer_timer = 0
+            self.source_remove(ppt)
+
+    def get_mouse_position(self) -> tuple[int, int]:
+        return self.client.get_mouse_position()
+
+    def show_remote_pointer(self, wid: int, rx: int, ry: int, cx: int, cy: int) -> None:
+        """
+        Show the pointer of another client (or of the shadowed display) as an overlay.
+        The overlay is drawn on the windows, which is why this lives here rather than
+        in the `pointer` subsystem - which is what calls it, with our own pointer
+        position as `cx`, `cy` (see `PointerClient.show_remote_pointer`).
+        """
+        log("show_remote_pointer(%i, %i, %i) current position is %i,%i", wid, rx, ry, cx, cy)
+        start_time = monotonic()
+        size = 10
+        for i, w in self._id_to_window.items():
+            # not all window implementations have this method:
+            # (but GLClientWindow does)
+            if show_pointer_overlay := getattr(w, "show_pointer_overlay", None):
+                if i == wid:
+                    value = rx, ry, size, start_time
+                else:
+                    value = ()
+                # noinspection calling-non-callable
+                show_pointer_overlay(value)
+
+    @staticmethod
+    def scale_pointer(pointer) -> tuple[int, int]:
+        # subclass may scale this:
+        # return int(pointer[0]/self.xscale), int(pointer[1]/self.yscale)
+        return round(pointer[0]), round(pointer[1])
+
+    def send_input_devices(self, fmt: str, input_devices: dict[int, dict[str, Any]]) -> None:
+        assert self.server_input_devices
+        self.send(POINTER_DEVICES, fmt, input_devices)
+
+    def poll_pointer(self) -> bool:
+        pos = self.get_mouse_position()
+        if pos != self.poll_pointer_position:
+            self.poll_pointer_position = pos
+            device_id = -1
+            wid = 0
+            log(f"poll_pointer() updated position: {pos}")
+            self.get_subsystem("pointer").send_mouse_position(device_id, wid, pos)
+        return True

@@ -7,7 +7,7 @@
 #new recommended way of using the glib main loop:
 from dbus.mainloop.glib import DBusGMainLoop
 DBusGMainLoop(set_as_default=True)
-import dbus  #pylint: disable=wrong-import-position
+import dbus   # pylint: disable=wrong-import-position
 
 
 #NAME = "org.freedesktop.ScreenSaver"
@@ -17,12 +17,12 @@ PATH = "/org/gnome/ScreenSaver"
 
 def main():
     from xpra.platform import program_context
-    with program_context("ScreenSaver-Listener", "ScreenSaver Listener"):
+    with program_context("ScreenSaver-listener", "ScreenSaver listener"):
         dbus_session = dbus.SessionBus()
         def active_changed(active):
             print("screensaver active status changed: %s" % (active, ))
         dbus_session.add_signal_receiver(active_changed, "ActiveChanged", NAME, path=PATH)
-        from gi.repository import GLib
+        from gi.repository import GLib  # @UnresolvedImport
         loop = GLib.MainLoop()
         loop.run()
 

@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 # This file is part of Xpra.
-# Copyright (C) 2016, 2017 Antoine Martin <antoine@xpra.org>
+# Copyright (C) 2016 Antoine Martin <antoine@xpra.org>
 # Xpra is released under the terms of the GNU GPL v2, or, at your option, any
 # later version. See the file COPYING for details.
 
 import unittest
 
-from xpra.codecs.image_wrapper import ImageWrapper
+from xpra.codecs.image import ImageWrapper
 from xpra.codecs import rgb_transform
 
 X = 0
@@ -15,6 +15,7 @@ W = 640
 H = 480
 D = 24
 
+
 class RGBTransformTest(unittest.TestCase):
 
     def make_test_image(self, fmt, buf):
@@ -22,26 +23,26 @@ class RGBTransformTest(unittest.TestCase):
         if fmt=="BGR565":
             stride = W*2
         l = stride*H
-        return ImageWrapper(X, Y, W, H, memoryview(bytes(buf[:l])), fmt, D, stride, planes=ImageWrapper.PACKED)
+        return ImageWrapper(X, Y, W, H, (memoryview(bytes(buf[:l])),), fmt, D, stride, planes=ImageWrapper.PACKED)
 
     def test_rgb_reformat(self):
+        from unit.test_util import LoggerSilencer
+        from xpra.codecs.argb import argb  # pylint: disable=no-name-in-module
+        with LoggerSilencer(rgb_transform):
+            with LoggerSilencer(argb):
+                self.do_test_rgb_reformat()
+
+    def do_test_rgb_reformat(self):
         rgb_reformat = rgb_transform.rgb_reformat
         save_PIL_conv = rgb_transform.PIL_conv
         save_PIL_conv_noalpha = rgb_transform.PIL_conv_noalpha
         buf = bytearray(W*H*4)
-        #silence warnings:
-        rgb_transform.log.warn = rgb_transform.log.debug
-        try:
-            from xpra.codecs.argb.argb import log
-            log.warn = log.debug
-        except ImportError:
-            pass
         for from_fmt, to_fmts in {
             "BGRA"  : ("RGB", "RGBX", "RGBA"),
             "BGRX"  : ("RGB", "RGBX",),
             "r210"  : ("RGBA", "RGBX", "RGB"),
             "BGR565": ("RGBA", "RGBX", "RGB"),
-            }.items():
+        }.items():
             for to_fmt in to_fmts:
                 for pillow in (True, False):
                     if pillow:
@@ -60,8 +61,10 @@ class RGBTransformTest(unittest.TestCase):
                     r = rgb_reformat(img, (), transparency)
                     assert r is False
 
+
 def main():
     unittest.main()
+
 
 if __name__ == '__main__':
     main()

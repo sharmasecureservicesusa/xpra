@@ -1,56 +1,52 @@
 # This file is part of Xpra.
-# Copyright (C) 2018-2020 Antoine Martin <antoine@xpra.org>
+# Copyright (C) 2018 Antoine Martin <antoine@xpra.org>
 # Xpra is released under the terms of the GNU GPL v2, or, at your option, any
 # later version. See the file COPYING for details.
 
-from xpra.log import Logger
+from xpra.log import Logger, consume_verbose_argv
+
 log = Logger("network", "util", "win32")
 
 
 def get_interface_info(_fd, iface):
-    from xpra.platform.win32.comtypes_util import QuietenLogging
-    with QuietenLogging():
-        try:
-            from comtypes import CoInitialize               #@UnresolvedImport
-            CoInitialize()
-            from comtypes.client import CreateObject        #@UnresolvedImport
-            o = CreateObject("WbemScripting.SWbemLocator")
-            s = o.ConnectServer(".", "root\\cimv2")
-            query = "SELECT * FROM Win32_NetworkAdapter WHERE GUID='%s'" % iface
-            res = s.ExecQuery(query)
+    from xpra.platform.win32.comtypes_util import CIMV2_Query
+    query = "SELECT * FROM Win32_NetworkAdapter WHERE GUID='%s'" % iface
+    try:
+        with CIMV2_Query(query) as res:
             log("ExecQuery(%s) returned %i rows", query, res.Count)
-            if res.Count==1:
+            if res.Count == 1:
                 for r in res:
                     props = {}
-                    for k,ik,conv in (
-                        ("AdapterType", "adapter-type", str),
-                        ("Caption",     "caption",      str),
-                        ("Description", "description",  str),
-                        ("DeviceID",    "id",           int),
-                        ("GUID",        "GUID",         str),
-                        ("Index",       "index",        int),
-                        ("Name",        "name",         str),
-                        ("ProductName", "product-name", str),
-                        ("Speed",       "speed",        int),
-                        ):
+                    for k, ik, conv in (
+                            ("AdapterType", "adapter-type", str),
+                            ("Caption", "caption", str),
+                            ("Description", "description", str),
+                            ("DeviceID", "id", int),
+                            ("GUID", "GUID", str),
+                            ("Index", "index", int),
+                            ("Name", "name", str),
+                            ("ProductName", "product-name", str),
+                            ("Speed", "speed", int),
+                    ):
                         try:
                             v = conv(r.Properties_[k].Value)
                         except Exception as e:
                             log.error("Error retrieving '%s' from network adapter record:", k)
-                            log.error(" %s", e)
+                            log.estr(e)
                         else:
                             props[ik] = v
                     log("get_interface_info(%s)=%s" % (iface, props))
                     return props
-        except Exception as e:
-            log("get_interface_info(%s)", iface, exc_info=True)
-            from xpra.util import first_time
-            if first_time("win32-network-query"):
-                log.info("cannot query network interface:")
-                log.info(" %s", e)
-        return {}
+    except Exception as e:
+        log("get_interface_info(%s)", iface, exc_info=True)
+        from xpra.util.env import first_time
+        if first_time("win32-network-query"):
+            log.info("cannot query network interface:")
+            log.info(" %s", e)
+    return {}
 
-def get_tcp_info(sock):  #pylint: disable=unused-argument
+
+def get_tcp_info(_sock):  # pylint: disable=unused-argument
     """
     #not implemented yet!
     #the functions below would require administrator privileges:
@@ -74,15 +70,13 @@ def get_tcp_info(sock):  #pylint: disable=unused-argument
     return {}
 
 
-def main():
+def main() -> None:
     import sys
-    for x in sys.argv[1:]:
-        if x in ("--verbose", "-v"):
-            log.enable_debug()
     from xpra.platform import program_context
     with program_context("Network-Speed", "Network Speed Query Tool"):
+        consume_verbose_argv(sys.argv, "win32")
         from xpra.net.net_util import get_interfaces
-        from xpra.simple_stats import std_unit
+        from xpra.util.stats import std_unit
         interfaces = get_interfaces()
         for iface in interfaces:
             speed = get_interface_info(0, iface).get("speed", 0)
@@ -92,6 +86,7 @@ def main():
                 print("%s : %s" % (iface, s))
             except ValueError:
                 log.error("Error: parsing speed value '%s'", speed, exc_info=True)
+
 
 if __name__ == "__main__":
     main()

@@ -1,179 +1,380 @@
-# ![Encoding](https://xpra.org/icons/encoding.png) Encodings
+# Encodings
 
-Xpra supports a wide variety of picture and video encodings for sending the window contents to the client fast and efficiently.\
-For some background information on picture encodings, see [https://images.guide/](https://images.guide/).
+Xpra supports a wide variety of picture and video encodings for sending window
+contents to the client quickly and efficiently. For background information on
+picture encodings, see [images.guide](https://images.guide/).
 
-Choosing which encoding to use for a given window is best left to the xpra engine.\
-It will make this decision using the window's characteristics (size, state, metadata, etc), network performance (latency, congestion, etc), user preference, client and server capabilities and performance, etc
+Choosing an encoding is best left to the Xpra engine. It considers the window’s
+characteristics, network performance, user preferences, client and server
+capabilities, and available processing power.
 
-Generally, if any tuning is needed, instead of trying to guess what should be used and overriding the `encodings` and `encoding` options, it is best to use the `min-speed` and `min-quality` options instead.
+If tuning is needed, use `min-speed` and `min-quality` before overriding the
+`encodings` or `encoding` options. The `xpra configure encodings` tool is
+designed to help with this; use it first and try other options only later.
 
+<div class="docs-section-heading" markdown="1">
 
-***
+## Available encodings
 
+These encodings control how Xpra selects and compresses screen updates.
 
-## Encodings:
-<details>
-  <summary>pseudo encodings</summary>
+</div>
 
-The following pseudo encodings just control which actual encodings can be selected by the engine:
-* `auto` which is the default, allows all options\
-* `grayscale` does the same, but without sending colours - which saves some bandwidth (this saving is not always significant)\
-* `scroll` will try harder to send the screen updates using a list of motion vectors, if possible
+<div class="docs-grid" markdown="1">
+<section class="docs-card docs-card-wide" markdown="1">
 
-You can select the pseudo-encoding using the `--encoding=ENC` switch.
-</details>
-<details>
-  <summary>picture encodings</summary>
+### Pseudo encodings
 
-|Codename|[Bit Depths](../Features/Image-Depth.md)|Characteristics|Details|
-|--------|--------------------------|---------------|-------|
-|`mmap`|all|fastest|only available with local connections, selected automatically|
-|`rgb`|all|very fast|raw RGB pixels, potentially compressed with a stream compressor (ie: `lz4`)|
-|`webp`|24 / 32|good|fast, supports transparency, lossy and lossless modes|
-|`jpeg`|24|fast|easy to support|
-|`png`|24 / 32|slow|easy to support|
-|`png/P`|8|slow|only useful for 8-bit [desktop mode](./Start-Desktop.md)|
-|`png/L`|8|slow|greyscale|
-</details>
-<details>
-  <summary>video encodings</summary>
+Pseudo encodings control which actual encodings the engine may select:
 
-Using a video stream is often the most efficient way of sending large amounts of screen updates without consuming too much bandwidth.
-The xpra engine should automatically detect when it makes sense to switch to a video codec.
+- **`auto`** — the default; allows all options
+- **`grayscale`** — allows all options without sending colours, which can save
+  bandwidth
+- **`scroll`** — tries harder to send screen updates using motion vectors; see
+  [the `scroll` encoding](../Subsystems/Window.md#the-scroll-encoding) for the
+  semantics client implementations must honour
 
-|Codename|[Bit Depths](../Features/Image-Depth.md)|Characteristics
-|--------|--------------------------|---------------|
-|`vp8`|24|fast but less efficient|
-|`vp9`|24 / 30|more efficient but somewhat slower|
-|`h264`|24 / 30|licensing issues|
-|`hevc`|24 / 30|licensing issues - usually slower|
+Select one with `--encoding=ENC`.
 
-Which ones of these video encodings are available depends on the video encoders enabled:
+</section>
 
+<section class="docs-card" markdown="1">
 
-### Video Encoders
-Xpra ships the following encoder modules:
-|Codename|Encodings supported|Notes|
-|--------|-------------------|-----|
-|`vpx`|`vp8`, `vp9`|
-|`x264`|`h264`|fast|
-|`x265`|`hevc`|slower|
-|[`nvenc`](./NVENC.md)|`h264`, `hevc`|fastest (requires hardware)|
-|`ffmpeg`|all|capabilities vary|
+### Local and raw pixels
 
-Which encodings are actually supported by each encoder may vary, depending on the version used, the build options, hardware capabilities, etc.
+- **`mmap`** — all bit depths; fastest; only available with local connections
+  and selected automatically
+- **`rgb`** — all bit depths; very fast; raw RGB pixels, potentially compressed
+  with a stream compressor such as `lz4`
 
-You can choose which video encoders are loaded at runtime using the `video-encoders` option.
+</section>
 
-Some of these video encoders may require a colorspace conversion step:
-</details>
-<details>
-  <summary>colorspace Conversion</summary>
+<section class="docs-card" markdown="1">
 
-These modules are used for:
-* converting the pixel data received by the xpra server into a pixel format that can be consumed by the video encoders
-* converting the pixel data from the video decoders into a pixel format that can be used to paint the client's window (different windows may have different capabilities)
-* up / down scaling the pixel data when needed
-|Codename|Colorspaces supported|Notes|
-|--------|-------------------|-----|
-|`cython`|`r210`, `BGR48`, `GBRP10`, `YUV444P10`|slow but useful for some high bit depth modes|
-|`swscale`|`RGB24`, `BGR24`, `0RGB`, `BGR0`, `ARGB`, `BGRA`, `ABGR`, `YUV420P`, `YUV422P`, `YUV444P`, `GBRP`, `NV12`|fast|
-|`libyuv`|`BGRX`, `YUV420P`, `NV12`|fastest|
+### Compressed picture encodings
 
-You can choose which colorspace conversion modules are loaded at runtime using the `csc-modules` option.
-</details>
-<details>
-  <summary>video decoders</summary>
+- **`webp`** — 24 / 32 bit; good; fast, with transparency and lossy or lossless
+  modes
+- **`jpeg`** — 24 bit; fast and easy to support
+- **`avif`** — 24 bit; average; limited support
+- **`png`** — 24 / 32 bit; slow and easy to support
+- **`png/P`** — 8 bit; slow; useful for 8-bit [desktop mode](Desktop.md)
+- **`png/L`** — 8 bit; slow; greyscale
 
-Xpra ships the following decoder modules:
-|Codename|Encodings supported|
-|--------|-------------------|
-|`avcodec2`|all|
-|`vpx`|`vp8`, `vp9`|
+</section>
+</div>
 
-You can choose which video decoders are loaded at runtime using the `video-decoders` option.
-</details>
+<div class="docs-section-heading" markdown="1">
+
+## Video encodings
+
+Video streams are often the most efficient way to send large amounts of screen
+updates without consuming too much bandwidth. Xpra automatically detects when
+switching to a video codec makes sense.
+
+</div>
+
+<div class="docs-grid" markdown="1">
+<section class="docs-card" markdown="1">
+
+### VP8 and VP9
+
+- **`vp8`** — 24 bit; fast but less efficient
+- **`vp9`** — 24 / 30 bit; more efficient but somewhat slower
+
+</section>
+
+<section class="docs-card" markdown="1">
+
+### H.264 and HEVC
+
+- **`h264`** — 24 / 30 bit; licensing issues
+- **`hevc`** — 24 / 30 bit; licensing issues and usually slower
+
+</section>
+
+<section class="docs-card" markdown="1">
+
+### AV1
+
+**`av1`** supports 24-bit colour. It is the most efficient video encoding, but
+does not provide a lossless mode.
+
+</section>
+
+<section class="docs-card docs-card-wide" markdown="1">
+
+### Video encoders
+
+Xpra ships these encoder modules. Availability and supported encodings can vary
+with the Xpra version, build options, and hardware capabilities.
+
+- **`vpx`** — `vp8`, `vp9`
+- **`x264`** — `h264`; fast
+- **[`nvenc`](NVENC.md)** — `h264`, `hevc`, `av1`; fastest, requires hardware
+
+Choose which modules are loaded at runtime with `video-encoders`.
+
+</section>
+
+<section class="docs-card docs-card-wide" markdown="1">
+
+### Colorspace conversion
+
+Some video encoders require a colorspace conversion step. These modules can:
+
+- convert pixels received by the server into a format consumed by video
+  encoders
+- convert decoded pixels into a format that can paint the client window
+- scale pixels up or down when needed
+
+Available modules include:
+
+- **`cython`** — `r210`, `BGR48`, `GBRP10`, `YUV444P10`; slow but useful for
+  high-bit-depth modes
+- **`libyuv`** — `BGRX`, `YUV420P`, `NV12`; fastest
+
+Choose loaded modules at runtime with `csc-modules`.
+
+</section>
+
+<section class="docs-card docs-card-wide" markdown="1">
+
+### Video decoders
+
+These are the streams that each decoder module accepts. Everything is 8 bits per
+channel unless stated otherwise. The hardware decoders only support what the
+driver and the GPU support.
+
+| Decoder | Encoding | Chroma | Notes |
+|-|-|-|-|
+| `openh264` | `h264` | 4:2:0 | |
+| `vpx` | `vp8` | 4:2:0 | |
+| `vpx` | `vp9` | 4:2:0, 4:2:2, 4:4:4 | also 10-bit 4:2:0 |
+| `dav1d` | `av1` | 4:2:0, 4:2:2, 4:4:4, monochrome | also 10-bit 4:2:0 |
+| `aom` | `av1` | 4:2:0, 4:2:2, 4:4:4 | also high bit depths |
+| `de265` | `hevc` | 4:2:0, 4:2:2, 4:4:4 | |
+| `libva` | `h264` | 4:2:0, 4:4:4 | hardware, see [limitations](#libva-h264-limitations) |
+| `libva` | `vp8`, `vp9` | 4:2:0 | hardware |
+| `nvdec` | `h264` | 4:2:0 | NVIDIA hardware, not built by default |
+| `mf` | `h264`, `hevc`, `vp9`, `av1` | 4:2:0 | MS Windows |
+| `vt` | `h264`, `hevc` | 4:2:0 | macOS VideoToolbox |
+| `vpl` | `hevc` | 4:4:4 | Intel oneVPL |
+
+Choose which modules are loaded at runtime with `video-decoders`.
+Use `xpra video` to see what is available on your system.
+
+The `libva`, `nvdec` and `vpl` decoders are disabled by default on Linux: they need
+to load their libraries on a thread which is [sandboxed](Seccomp.md).
+Start the client with `--seccomp=no` to use them.
+
+</section>
+
+<section class="docs-card docs-card-wide" markdown="1">
+
+### `libva` H.264 limitations
+
+Most decoders use a library or an operating system component which parses the
+stream. The `libva` decoder has to parse the headers itself, and it only
+supports the features that real-time encoders use:
+
+| Feature | Supported |
+|-|-|
+| I and P frames, multiple slices | yes |
+| multiple reference frames, weighted prediction | yes |
+| B-frames | no, rejected |
+| long term reference frames | no, rejected |
+| interlaced video | no |
+| more than 8 bits per channel | no |
+| custom scaling matrices | no: the picture will be corrupted, and a warning is logged. See [#5235](https://github.com/Xpra-org/xpra/issues/5235) |
+
+The Xpra encoders do not enable custom scaling matrices. If a stream from another
+source needs one of these features, use another decoder, ie:
+`--video-decoders=openh264,vpx`.
+
+</section>
+</div>
+
+<div class="docs-section-heading" markdown="1">
 
 ## Diagnostics
-<details>
-  <summary>list all the encodings available with the current installation</summary>
+
+Use these commands to see which encodings, codecs, and conversion modules are
+available in the current installation.
+
+</div>
+
+<div class="docs-grid" markdown="1">
+<section class="docs-card" markdown="1">
+
+### List available encodings
 
 ```shell
 xpra encoding
 ```
-(on MS Windows and MacOS, you can also use the `Encodings_info` wrapper)
-</details>
-<details>
-  <summary>list all the video codecs and colorspace conversion modules available</summary>
+
+On Windows and macOS, you can also use the `Encodings_info` wrapper.
+
+</section>
+
+<section class="docs-card" markdown="1">
+
+### List video codecs and conversion modules
 
 ```shell
 xpra video
 ```
-</details>
-<details>
-  <summary>list encodings available to the client</summary>
+
+</section>
+
+<section class="docs-card" markdown="1">
+
+### List client encodings
 
 ```shell
 xpra attach --encoding=help
 ```
-</details>
-<details>
-  <summary>list encodings available to the server</summary>
+
+</section>
+
+<section class="docs-card" markdown="1">
+
+### List server encodings
 
 ```shell
-xpra start --encoding=help
+xpra seamless --encoding=help
 ```
-</details>
-<details>
-  <summary>debug logging switches</summary>
+
+</section>
+
+<section class="docs-card docs-card-wide" markdown="1">
+
+### Enable encoding debug logs
 
 ```shell
-xpra start -d damage,compress,encoding
+xpra seamless -d damage,compress,encoding
 ```
-</details>
 
+</section>
+</div>
 
-***
+<div class="docs-section-heading" markdown="1">
 
+## Tuning
 
-# Tuning
-Warning: tuning is very often misused and ends up being counterproductive.
-<details>
-  <summary>Preventing blurry screen updates</summary>
+Tuning is often misused and can make performance worse. Start with the
+automatic selection and minimum quality or speed settings before forcing a
+specific encoding.
 
-Rather than selecting a lossless picture encoding, which may use far too much bandwidth and cause performance issues:
-* make sure that the applications are correctly detected: either using the application's command [content-type](../../fs/share/xpra/content-type) and [content-categories](../../fs/share/xpra/content-categories/10_default.conf) mapping
-* raise the `min-quality` and / or lower the `min-speed`
-* maybe lower the `auto-refresh` delay - just be aware that the lossless auto-refresh can be costly (as all lossless frames are)
-</details>
-<details>
-  <summary>Quality</summary>
+</div>
 
-Acceptable values range from 1 (lowest) to 100 (lossless). \
-Rather than tuning the `quality` option, it is almost always preferable to set the `min-quality` instead. \
-Using lower values saves bandwidth and CPU, but the screen updates may become more blurry.
-</details>
-<details>
-  <summary>Speed</summary>
+<div class="docs-grid" markdown="1">
+<section class="docs-card docs-card-wide" markdown="1">
 
-Acceptable values range from 1 (lowest) to 100 (lossless). \
-Rather than tuning the `speed` option, it is almost always preferable to set the `min-speed` instead. \
-Using lower values costs more CPU, which reduces bandwidth consumption but may also lower the framerate.
-</details>
-<details>
-  <summary>Best</summary>
+### Prevent blurry screen updates
 
-The best possible setup is to use [NVENC](./NVENC.md) or another hardware encoder supported by `libva`: hardware encoders compress very well and do so incredibly fast.
-</details>
-<details>
-  <summary>Further reading!</summary>
+Rather than selecting a lossless picture encoding, which may use too much
+bandwidth and cause performance issues:
 
-* [x264 tradeoffs](http://alax.info/blog/1394)
-* [fps vs noise](http://blog.malayter.com/2010/12/presets-versus-quality-in-x264-encoding.html)
-* [fps vs size](http://blogs.motokado.com/yoshi/2011/06/25/comparison-of-x264-presets/)
-* [Falsehoods programmers believe about video](https://haasn.xyz/posts/2016-12-25-falsehoods-programmers-believe-about-%5Bvideo-stuff%5D.html)
+- make sure applications are detected correctly using the
+  [content-type](https://github.com/Xpra-org/xpra/tree/master/fs/etc/xpra/content-type)
+  and
+  [content-categories](https://github.com/Xpra-org/xpra/tree/master/fs/etc/xpra/content-categories/10_default.conf)
+  mappings
+- raise `min-quality` and/or lower `min-speed`
+- consider lowering the [auto-refresh](#auto-refresh) delay, while remembering
+  that lossless refreshes can be costly
 
-When comparing performance, make sure that you use the right metrics... \
-The number of updates per second (aka `fps`) is not always a good one: if there are many small regions, this can be a good or a bad thing.
-</details>
+</section>
+
+<section class="docs-card" markdown="1">
+
+### Auto-refresh
+
+Areas sent with a lossy encoding are refreshed losslessly once they stop changing.
+`auto-refresh-delay` is the minimum delay in seconds (default: `0.15`), the server
+increases it for large windows, low quality or speed, and limited bandwidth.
+`0` disables it.
+
+Change it on a running session with
+`xpra control :DISPLAY auto-refresh 0.5 [WID...]`, force a refresh with
+`xpra control :DISPLAY refresh [WID...]`, and debug it with `-d refresh`.
+
+</section>
+
+<section class="docs-card" markdown="1">
+
+### Quality
+
+Values range from 1 (lowest) to 100 (lossless). Rather than tuning `quality`,
+use `min-quality`. Lower values save bandwidth and CPU but may make updates
+more blurry.
+
+</section>
+
+<section class="docs-card" markdown="1">
+
+### Speed
+
+Values range from 1 (lowest) to 100 (lossless). Rather than tuning `speed`, use
+`min-speed`. Lower values use more CPU, reducing bandwidth consumption but
+possibly lowering the framerate.
+
+</section>
+
+<section class="docs-card" markdown="1">
+
+### Best performance
+
+Use [NVENC](NVENC.md) or another hardware encoder supported by `libva` when
+available. Hardware encoders compress very well and do so extremely quickly.
+
+</section>
+
+<section class="docs-card docs-card-wide" markdown="1">
+
+### Video latency
+
+`x264` can hold back up to 2 frames to improve compression and use more CPU cores,
+but only for windows showing `video` content. Everything else is encoded without
+any delay. B-frames are only used for `video` content, and only if all the client's
+`h264` decoders support them (`openh264` does).
+
+| Encoder | Decoder | Frames held back | Latency |
+|-|-|-|-|
+| `x264` with B-frames | `openh264` | 2 by the encoder, 2 by the decoder | 230ms |
+| `x264` | `openh264` or `libva` | 1 by the encoder | 100ms |
+| `x264` without delay | `openh264` | none | 70ms |
+| `vpl` | `libva` | none | 50ms |
+
+This is the median time from an application drawing a frame to the client showing it,
+at 640x480 and 25 fps with `speed=30`, with the client and server on the same dual
+core Intel i5-6200U. Compare the rows with each other, other systems will differ:
+each frame held back costs one frame interval (40ms at 25 fps).
+
+When the video pauses, the server waits between 150 and 500 milliseconds before
+flushing each frame that was held back, so the last picture can be late.
+The next frame then starts a new stream, which uses more bandwidth.
+
+To reduce the latency at the expense of bandwidth or framerate, set:
+
+- `XPRA_B_FRAMES=0` for the client or the server, to never use B-frames
+- `XPRA_X264_MAX_DELAYED_FRAMES=0` for the server, to never hold back any frames
+
+</section>
+
+<section class="docs-card docs-card-wide" markdown="1">
+
+### Further reading
+
+- [x264 tradeoffs](http://alax.info/blog/1394)
+- [FPS versus noise](http://blog.malayter.com/2010/12/presets-versus-quality-in-x264-encoding.html)
+- [FPS versus size](http://blogs.motokado.com/yoshi/2011/06/25/comparison-of-x264-presets/)
+- [Falsehoods programmers believe about video](https://haasn.xyz/posts/2016-12-25-falsehoods-programmers-believe-about-%5Bvideo-stuff%5D.html)
+
+When comparing performance, use the right metrics. Updates per second (`fps`)
+are not always meaningful: many small regions can make a high or low count
+misleading.
+
+</section>
+</div>

@@ -3,23 +3,38 @@
 Xpra synchronizes the DPI from the client to the server, so that applications will render with the correct settings and "look right" on the client.
 This may affect fonts, window sizes, cursors sizes, etc.
 
-See also: [image depth](./Image-Depth)
+See also: [image depth](Image-Depth.md)
+
+<div class="docs-section-heading" markdown="1">
 
 ## Important caveats:
+
+</div>
+
 * support varies greatly depending on the operating system and version, desktop environment, number of monitors attached and their resolution, etc
 * with X11, there are far too many places where the DPI can be looked up, many places where it can be overridden
-* for virtualized "hardware DPI" which some applications calculate from the virtual monitor dimensions, you will need a patched [Xdummy](./Xdummy) driver and [FakeXinerama](../../../libfakeXinerama): without a patched dummy driver, the hardware DPI - as reported by `xdpyinfo` - cannot be updated at runtime and must be set in advance, either in the `/etc/xpra/xorg.conf` file or on the `Xvfb` command line
+* for virtualized "hardware DPI" which some applications calculate from the virtual monitor dimensions, you will need a v0.4.0 or later [Xdummy](../Usage/Xdummy.md) driver. With Xvfb or with older versions of the `dummy` driver, the hardware DPI - as reported by `xdpyinfo` - cannot be updated at runtime and must be set in advance, either in the `/etc/xpra/xorg.conf` file or on the `Xvfb` command line
 * many applications will not reload the DPI settings, so they must be started _after_ the client connects to get the correct DPI value (you may want to use `start-after-connect`)
 
 
+<div class="docs-section-heading" markdown="1">
+
 ## Debugging
-For [debugging](https://github.com/Xpra-org/xpra/wiki/Debugging) or [reporting issues](https://github.com/Xpra-org/xphttps://github.com/Xpra-org/xpra/issues/new), the most relevant pieces of information can be collected from:
+
+</div>
+
+For [debugging](../Debugging.md) or [reporting issues](https://github.com/Xpra-org/xpra/issues/new), the most relevant pieces of information can be collected from:
 * client and server debug output with `-d dpi` command line switch
 * `xdpyinfo` output
 * `xrandr` output
 
 
+<div class="docs-section-heading" markdown="1">
+
 ## Technical details
+
+</div>
+
 * [Physical vs logical DPI on X](https://www.mail-archive.com/xorg-devel@lists.x.org/msg57713.html)
 * [Of DPIs, desktops, and toolkits](https://www.happyassassin.net/2015/07/09/of-dpis-desktops-and-toolkits/)
 * win32 API:
@@ -36,16 +51,22 @@ For [debugging](https://github.com/Xpra-org/xpra/wiki/Debugging) or [reporting i
 * [Xorg: setting DPI manually](https://wiki.archlinux.org/index.php/xorg#Setting_DPI_manually)
 * [KDE & Qt Applications and High DPI Displays with Scaling](https://cullmann.io/posts/kde-qt-highdpi-scaling/)
 * how different versions of windows [use different icon sizes and where](http://stackoverflow.com/a/3244679/428751)
+* with `Gnome`, there are many more scaling and font settings, ie: `gsettings set org.gnome.desktop.interface text-scaling-factor 1.5`
 
+
+<div class="docs-section-heading" markdown="1">
 
 ## xpra DPI issues
-* [Ubuntu packaging problems](./Distribution-Packages-Ubuntu)
+
+</div>
+
+* [#882](https://github.com/Xpra-org/xpra/issues/882) Do not use Debian or Ubuntu - these distributions seem unable to run `dummy` properly
+* [Ubuntu packaging problems](https://github.com/Xpra-org/xpra/wiki/Distribution-Packages-Ubuntu)
 * [#697](https://github.com/Xpra-org/xpra/issues/697) GTK screen dimension detection is broken with high DPI displays on windows7 and later
 * [#163](https://github.com/Xpra-org/xpra/issues/163) pass client DPI preference to server and use sane default value of `96`
 * [#976](https://github.com/Xpra-org/xpra/issues/976) client display scaling
 * [#919](https://github.com/Xpra-org/xpra/issues/919) frame extents synchronization
 * [#887](https://github.com/Xpra-org/xpra/issues/887) chrome DPI
-* [#882](https://github.com/Xpra-org/xpra/issues/882) DPI with Ubuntu - not fixable as Ubuntu does not use [Xdummy](./Xdummy)
 * [#1086](https://github.com/Xpra-org/xpra/issues/1086) DPI handling improvements, MacOS support
 * [#1215](https://github.com/Xpra-org/xpra/issues/1215) patched dummy driver for Debian and Ubuntu
 * [#1193](https://github.com/Xpra-org/xpra/issues/1193) bug with client command line switch handling

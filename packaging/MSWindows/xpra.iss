@@ -1,13 +1,13 @@
 [Setup]
-AppName=Xpra
+AppName=Xpra (64-bit)
 AppId=Xpra_is1
-AppVersion=4.2
-AppVerName=Xpra 4.2
-UninstallDisplayName=Xpra 4.2
+AppVersion=8.0
+AppVerName=Xpra 8.0
+UninstallDisplayName=Xpra 8.0
 AppPublisher=xpra.org
 AppPublisherURL=http:;xpra.org/
-DefaultDirName={pf}\Xpra
-DefaultGroupName=Xpra
+DefaultDirName={commonpf}\Xpra
+DefaultGroupName=Xpra (64-bit)
 DisableProgramGroupPage=true
 OutputDir=dist
 OutputBaseFilename=Xpra_Setup
@@ -16,34 +16,35 @@ OutputBaseFilename=Xpra_Setup
 Compression=lzma2/max
 SolidCompression=yes
 AllowUNCPath=false
-VersionInfoVersion=4.2
+VersionInfoVersion=8.0
 VersionInfoCompany=xpra.org
 VersionInfoDescription=multi-platform screen and application forwarding system
 WizardImageFile=packaging\MSWindows\xpra-logo.bmp
 WizardSmallImageFile=packaging\MSWindows\xpra.bmp
 LicenseFile=COPYING
 UninstallDisplayIcon={app}\Xpra-Launcher.exe
-ArchitecturesInstallIn64BitMode=
-ArchitecturesAllowed=
+ArchitecturesInstallIn64BitMode=x64compatible
+ArchitecturesAllowed=win64
+;UsePreviousAppDir=false
 
 [Dirs]
-Name: {app}; Flags: uninsalwaysuninstall;
+Name: "{app}"; Flags: uninsalwaysuninstall;
+Name: "{commonappdata}\Xpra"; Permissions: users-readexec admins-full;
+Name: "{commonappdata}\SSH"; Permissions: users-readexec admins-full; Attribs: notcontentindexed;
 
 [Files]
 Source: dist\*; Excludes: "etc\xpra"; DestDir: {app}; Flags: ignoreversion recursesubdirs createallsubdirs;
-Source: dist\etc\xpra\*; DestDir: "{commonappdata}\Xpra"; Flags: recursesubdirs createallsubdirs uninsneveruninstall; AfterInstall: PostInstall()
+Source: dist\etc\xpra\*; DestDir: "{commonappdata}\Xpra"; Flags: recursesubdirs createallsubdirs uninsneveruninstall;
 
 [InstallDelete]
-Type: filesandordirs; Name: "{app}\lib\*.py*"
-Type: filesandordirs; Name: "{app}\lib\library.zip"
-Type: filesandordirs; Name: "{app}\lib\xpra"
+Type: filesandordirs; Name: "{app}\lib"
 
 [Icons]
 Name: "{group}\Xpra"; Filename: {app}\Xpra.exe; WorkingDir: {app}
-Name: "{group}\Xpra Session Browser"; Filename: {app}\Xpra_Browser.exe; WorkingDir: {app}
-Name: "{group}\Xpra Homepage"; Filename: "{app}\website.url"
-Name: "{group}\Xpra Command Manual"; Filename: "{app}\manual.html"
-Name: "{group}\Xpra Shadow Server"; Filename: {app}\Xpra.exe; WorkingDir: {app}; Parameters: "shadow --bind-tcp=0.0.0.0:14000 --tcp-auth=sys --ssl-cert=""{commonappdata}\Xpra\ssl-cert.pem"""; IconFilename: {app}\icons\server-connected.ico
+Name: "{group}\Session Browser"; Filename: "{app}\Xpra.exe"; Parameters: "sessions"; WorkingDir: {app}; IconFilename: {app}\share\xpra\icons\mdns.ico
+Name: "{group}\Documentation"; Filename: "{app}\website.url"; IconFilename: {app}\share\xpra\icons\xpra.ico
+Name: "{group}\Shadow Server"; Filename: "{app}\Xpra.exe"; WorkingDir: {app}; Parameters: "shadow --bind-tcp=0.0.0.0:14500,auth=sys,ssl-cert=auto"; IconFilename: {app}\share\xpra\icons\server-connected.ico
+Name: "{group}\Configuration"; Filename: "{app}\Configure.exe"; WorkingDir: {app}; IconFilename: {app}\share\xpra\icons\features.ico
 
 
 [Run]
@@ -175,39 +176,15 @@ end;
 
 procedure PostInstall();
 var
-  cert, config, saved_config, args, openssl, ssh_keygen, rsa_key: string;
+  xpra_exe: string;
   ResultCode: integer;
 begin
-  cert := ExpandConstant('{commonappdata}\Xpra\ssl-cert.pem');
-  if (NOT FileExists(cert)) then
-  begin
-    config := ExpandConstant('{app}\openssl.cfg');
-    args := 'req -new -newkey rsa:4096 -days 365 -nodes -x509 -config "'+config+'" -subj "/C=US/ST=Denial/L=Springfield/O=Dis/CN=localhost" -out "'+cert+'" -keyout "'+cert+'"';
-    openssl := ExpandConstant('{app}\OpenSSL.exe');
-    Exec(openssl, args, '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-  end;
-  //move old config file:
-  config := ExpandConstant('{app}\xpra.conf');
-  saved_config := ExpandConstant('{app}\etc\xpra.conf.bak');
-  if (FileExists(config)) then
-  begin
-	RenameFile(config, saved_config);
-  end;
-  //ssh host key:
-  ssh_keygen := ExpandConstant('{app}\ssh-keygen.exe');
-  if (FileExists(ssh_keygen)) then
-  begin
-    CreateDir(ExpandConstant('{commonappdata}\SSH'));
-    rsa_key := ExpandConstant('{commonappdata}\SSH\ssh_host_rsa_key');
-    if (NOT FileExists(rsa_key)) then
-    begin
-      args := '-P "" -t rsa -b 4096 -f "'+rsa_key+'"';
-      Exec(ssh_keygen, args, '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-    end;
-  end;
+  Log('PostInstall()');
+  xpra_exe := ExpandConstant('{app}\xpra.exe');
+  Exec(xpra_exe, 'setup-ssl', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   //store installation path:
-  RegWriteStringValue(HKEY_LOCAL_MACHINE, 'Software\Xpra',
-    'InstallPath', ExpandConstant('{app}'));
+  RegWriteStringValue(HKEY_LOCAL_MACHINE, 'Software\Xpra', 'InstallPath', ExpandConstant('{app}'));
+  Log('PostInstall() done');
 end;
 
 
@@ -263,6 +240,10 @@ begin
     begin
       UnInstallOldVersion();
     end;
+  end;
+  if (CurStep=ssPostInstall) then
+  begin
+    PostInstall();
   end;
 end;
 

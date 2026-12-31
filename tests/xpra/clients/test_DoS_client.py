@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # This file is part of Xpra.
-# Copyright (C) 2010-2013 Antoine Martin <antoine@xpra.org>
+# Copyright (C) 2010 Antoine Martin <antoine@xpra.org>
 # Xpra is released under the terms of the GNU GPL v2, or, at your option, any
 # later version. See the file COPYING for details.
 
@@ -8,11 +8,11 @@ import sys
 import socket
 
 from xpra.log import Logger
-log = Logger()
-
 from xpra.platform.dotxpra import DotXpra
 from xpra.net.bytestreams import SocketConnection
-from xpra.scripts.config import make_defaults_struct
+from xpra.config.defaults import make_defaults_struct
+
+log = Logger()
 
 
 def test_DoS(client_class_constructor, args):
@@ -28,7 +28,6 @@ def test_DoS(client_class_constructor, args):
     opts.jpegquality = 70
     opts.quality = 70
     opts.compression_level = 1
-    opts.encryption = ""
     display = sys.argv[1]
     target = DotXpra().socket_path(display)
     print("will attempt to connect to socket: %s" % target)

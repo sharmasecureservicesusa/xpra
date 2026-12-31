@@ -6,16 +6,16 @@
 
 import unittest
 
-from xpra.util import AdHocStruct
+from xpra.util.objects import AdHocStruct
 
 
 class TestDBUSHelper(unittest.TestCase):
 
     def test_struct(self):
         from xpra.dbus.helper import dbus_to_native
-        import dbus
+        from dbus import Struct, String  # @UnresolvedImport
         thestring = "foo"
-        struct = dbus.Struct((dbus.String(thestring),), signature=None)
+        struct = Struct((String(thestring),), signature=None)
         v = dbus_to_native(struct)
         assert v and isinstance(v, list)
         assert v[0] == thestring
@@ -61,7 +61,13 @@ class TestDBUSHelper(unittest.TestCase):
 def main():
     from xpra.os_util import WIN32
     if not WIN32:
-        unittest.main()
+        try:
+            import dbus
+            assert dbus
+        except ImportError:
+            print("WARNING: python-dbus not found, skipping dbus_helper_test")
+        else:
+            unittest.main()
 
 if __name__ == '__main__':
     main()

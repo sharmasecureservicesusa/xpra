@@ -1,15 +1,12 @@
 # This file is part of Xpra.
-# Copyright (C) 2017-2018 Antoine Martin <antoine@xpra.org>
+# Copyright (C) 2017 Antoine Martin <antoine@xpra.org>
 # Xpra is released under the terms of the GNU GPL v2, or, at your option, any
 # later version. See the file COPYING for details.
 
-#cython: language_level=3
-
-import struct
 from xpra.log import Logger
 log = Logger("win32")
 
-from libc.stdint cimport uintptr_t #pylint: disable=syntax-error
+from libc.stdint cimport uintptr_t  # pylint: disable=syntax-error
 
 cdef extern from "windows.h":
     ctypedef void *PVOID
@@ -33,6 +30,9 @@ cdef extern from "setappid.h" namespace "utility":
 def set_window_group(hwnd, value):
     log("propsys.set_window_group(%i, %s)", hwnd, value)
     cdef HWND hWnd = <HWND> (<uintptr_t> hwnd)
+    if value is None:
+        # removes the property, which must be done before the window is destroyed:
+        return SetAppID(hWnd, NULL)
     s = str(value).encode()
     cdef char *cstr = s
     cdef WCHAR[128] wstr

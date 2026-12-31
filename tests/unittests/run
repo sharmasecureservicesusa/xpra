@@ -1,38 +1,91 @@
-#!/usr/bin/bash
+#!/usr/bin/env bash
+set -e
 
 die() { echo "$*" 1>&2 ; exit 1; }
 
+#don't use tty prompts:
 export XPRA_NOTTY=1
-export XPRA_UTIL_DEBUG=${XPRA_UTIL_DEBUG:-0}
-export XPRA_TEST_DEBUG=${XPRA_TEST_DEBUG:-0}
+#don't use GUI dialogs (ie: password prompts):
+export XPRA_SKIP_UI=1
+[ "${GITHUB_RUN_ATTEMPT}" == "1" ] && DEFAULT_DEBUG=0 || DEFAULT_DEBUG=1
+export XPRA_UTIL_DEBUG=${XPRA_UTIL_DEBUG:-$DEFAULT_DEBUG}
+export XPRA_TEST_DEBUG=${XPRA_TEST_DEBUG:-$DEFAULT_DEBUG}
 export XPRA_HIDE_SUBPROCESS_OUTPUT=${XPRA_HIDE_SUBPROCESS_OUTPUT:-1}
+export XPRA_TEST_COVERAGE=${XPRA_TEST_COVERAGE:-1}
+export PYTHON=${PYTHON:-python3}
+#Ubuntu will spew far too many warnings without this:
+export NO_AT_BRIDGE=1
 #SAVED_PYTHONPATH=$PYTHONPATH
 
 UNITTESTS_DIR=`dirname $(readlink -f $0)`
 TESTS_DIR=`dirname $UNITTESTS_DIR`
 SRC_DIR=`dirname $TESTS_DIR`
+export XPRA_SOURCE_DIR="$SRC_DIR"
+export COVERAGE_RCFILE="${COVERAGE_RCFILE:-$UNITTESTS_DIR/.coveragerc}"
+export COVERAGE_FILE="${COVERAGE_FILE:-$UNITTESTS_DIR/.coverage}"
 
-INSTALL_ROOT="$SRC_DIR/dist/python3"
+PYTHON_VERSION=`$PYTHON --version | awk '{print $2}' | awk -F. '{print $1"."$2}'`
+
+
+INSTALL_ROOT="$SRC_DIR/dist/python${PYTHON_VERSION}"
+rm -fr $INSTALL_ROOT
 pushd $SRC_DIR
-python3 ./setup.py install --with-scripts --home=$INSTALL_ROOT || die "failed to build"
+# Debian's Python installs to `/usr/local` (`posix_local` scheme) unless we opt out:
+DEB_PYTHON_INSTALL_LAYOUT=deb $PYTHON ./setup.py install --without-nvidia --without-printing --without-docs --with-scripts --without-cython_tracing --${CYTHONIZE_MORE:-without}-cythonize_more --prefix=/usr --root=$INSTALL_ROOT $EXTRA_ARGS || die "failed to build"
 popd
+
+# the xvfb command in the generated config uses the runtime path of xorg.conf,
+# which does not exist when testing from the install root:
+XORG_CONF=`find "$INSTALL_ROOT" -path "*/etc/xpra/xorg.conf" | head -n 1`
+if [ -n "$XORG_CONF" ]; then
+    XORG_CONF_DIR=`dirname "$XORG_CONF"`
+    find "$INSTALL_ROOT" -name "55_server_x11.conf" -exec \
+        sed -i 's+\${XORG_CONFIG_PREFIX}/etc/xpra/+'"${XORG_CONF_DIR}"'/+g' {} +
+fi
 
 if [ `uname` == "Linux" ]; then
 	export "GDK_BACKEND=x11"
 fi
-export PYTHONPATH=`ls -d $INSTALL_ROOT/lib*/python`:.
+#why is every workaround for setuptools so cumbersome?
+
+export XPRA_MODULE_DIR=`find $INSTALL_ROOT -name xpra -type d -path "*/site-packages/xpra" -o -name xpra -type d -path "*/dist-packages/xpra"`
+if [ -z "${XPRA_MODULE_DIR}" ]; then
+	export XPRA_MODULE_DIR=`find $INSTALL_ROOT -name xpra -type d | egrep -v "etc/xpra|libexec/xpra|share/xpra" | head -n 1 | tr -d '\n'`
+fi
+export PYTHONPATH=".:`dirname $XPRA_MODULE_DIR`"
+echo "PYTHONPATH=${PYTHONPATH}"
 export PATH=$INSTALL_ROOT/bin:$PATH
-export XPRA_COMMAND=$INSTALL_ROOT/bin/xpra
-export XPRA_CONF_DIR=$INSTALL_ROOT/etc/xpra/
+export XPRA_COMMAND=${XPRA_COMMAND:-$INSTALL_ROOT/usr/bin/xpra}
+export XPRA_SIGNAL_WATCHER_COMMAND=${XPRA_SIGNAL_WATCHER_COMMAND:-$INSTALL_ROOT/usr/libexec/xpra/xpra_signal_listener}
+export XPRA_CONF_DIR=${XPRA_CONF_DIR:-$INSTALL_ROOT/etc/xpra/}
+export XPRA_APP_DIR=${XPRA_APP_DIR:-$INSTALL_ROOT/usr/share/xpra/}
+#create a fake html5 client directory:
+mkdir -p ${XPRA_APP_DIR}/www >& /dev/null
+echo "<html><head><title>fake html client</title></head><body>nothing here</body></html>" > ${XPRA_APP_DIR}/www/index.html
+
 
 pushd $UNITTESTS_DIR
-coverage erase
-./unit/run.py "$@"
-ls -la
-coverage combine
-ls -la
-coverage report -m
-ls -la
-coverage html
-xdg-open ./htmlcov/index.html
+if [ "${XPRA_TEST_COVERAGE}" == "1" ]; then
+    # not the `coverage` script, which prints a deprecation banner with newer coverage.py versions:
+    COVERAGE="$PYTHON -m coverage"
+    if ! $PYTHON -c "import coverage" >& /dev/null; then
+      echo "python3-coverage is not installed, turning off coverage report"
+      XPRA_TEST_COVERAGE=0
+    fi
+fi
+if [ "${XPRA_TEST_COVERAGE}" == "1" ]; then
+	${COVERAGE} erase
+fi
+
+$PYTHON ./unit/run.py "$@"
+
+if [ "${XPRA_TEST_COVERAGE}" == "1" ]; then
+	ls -la
+	${COVERAGE} combine
+	ls -la
+	${COVERAGE} report -m
+	ls -la
+	${COVERAGE} html
+	[ "$GITHUB_ACTIONS" ] || xdg-open ./htmlcov/index.html
+fi
 popd

@@ -1,80 +1,68 @@
-# ![sound](https://xpra.org/icons/package.png) Building RPMs
+# Building RPMs
 
 
-## Build requirements
-```shell
-dnf install gcc gcc-c++ \
-            libXtst-devel libXdamage-devel libxkbfile-devel \
-            python3-devel python3-Cython \
-            python3-gobject pygobject3-devel python3-cairo-devel \
-            gtk3-devel gobject-introspection-devel \
-            redhat-rpm-config \
-            pandoc
-```
-You may also refer to the more generic list of [dependencies](./Dependencies.md)
+<div class="docs-section-heading" markdown="1">
 
-## Extra dependencies
-<details>
-  <summary>Vfb command</summary>
-  
-To use [Xdummy](../Usage/Xdummy.md):
-```shell
-dnf install xorg-x11-server-Xorg xorg-x11-drv-dummy xorg-x11-xauth xorg-x11-xkb-utils
-```
-Otherwise, use `Xvfb`:
-```shell
-dnf install xorg-x11-server-Xvfb
-```
-</details>
-<details>
-  <summary>Video codecs</summary>
+## Repositories
 
-For video encoding support, install the private libraries and their development headers from from the [xpra.org repositories](https://github.com/Xpra-org/xpra/wiki/Download):
-```shell
-dnf install ffmpeg-xpra-devel x264-xpra-devel
-```
-Building against the default (and often outdated) host libraries or using third-party repositories (`EPEL`, `rpmfusion`, etc) is not recommended and not supported.
-</details>
-<details>
-  <summary>OpenGL</summary>
+</div>
 
-For [OpenGL accelerated client rendering](../Usage/Client-OpenGL.md) support, add this runtime dependency:
-```shell
-dnf install python3-pyopengl
-```
-</details>
+You must enable the following repositories to be able to install all the build dependencies:
 
-## Build
-```shell
-python3 ./setup.py install --without-html5 --without-printing
-```
+| Distributions     | Dependency                                         | Installation                                         | Notes                                                  |
+|-------------------|----------------------------------------------------|------------------------------------------------------|--------------------------------------------------------|
+| RHEL and clones   | [EPEL](https://docs.fedoraproject.org/en-US/epel/) | `dnf install epel-release`                           | use `epel-next-release` on CentOS stream               |
+| RHEL and clones   | `Power Tools`                                      | `dnf config-manager --set-enabled powertools`        | also known as `PowerTools` on some variants / versions |
+| RHEL 9 and clones | `CRB`                                              | `dnf config-manager --set-enabled crb`               |
+| All               | [rpmfusion](https://rpmfusion.org/)                | [configuration](https://rpmfusion.org/Configuration) |
 
-When building against the private video codec libraries, you must point the compiler and linker to their location, ie:
-<details>
-  <summary>for 64-bit builds</summary>
+<div class="docs-section-heading" markdown="1">
 
-```shell
-python3 ./setup.py install \
-        --rpath=/usr/lib64/xpra --pkg-config-path=/usr/lib64/xpra/pkgconfig
-        --without-html5 --without-printing
-```
-</details>
+## Install Build Requirements
 
-## ![RPM](https://xpra.org/icons/rpm.png)
+</div>
+
 The spec file can be found here:
 https://github.com/Xpra-org/xpra/tree/master/packaging/rpm/xpra.spec
 
+```shell
+dnf builddep xpra.spec
+```
+You may also refer to the more generic list of [dependencies](Dependencies.md)
+
+Alternatively, if you want to install a more limited set of build dependencies,
+you can use the `dev-env` build subcommand which will honour setup arguments. ie:
+```shell
+./setup.py dev-env --minimal --with-openh264
+```
+_(available in xpra v6.1 onwards)_
+
+
+<div class="docs-section-heading" markdown="1">
+
+## Build
+
+</div>
+
+```shell
+python3 ./setup.py install
+```
+
+<div class="docs-section-heading" markdown="1">
+
+## ![RPM](../images/icons/rpm.png)
+
+</div>
 
 The quick and easy way:
 ```shell
-mkdir -p ${HOME}/rpmbuild/SOURCES/ >& /dev/null
+mkdir -p ~/rpmbuild/SOURCES/ >& /dev/null
 git clone https://github.com/Xpra-org/xpra
 cd xpra
 python3 ./setup.py sdist --formats=xz
-cp dist/*xz ${HOME}/rpmbuild/SOURCES/
-cp patches/* ${HOME}/rpmbuild/SOURCES/
+cp dist/*xz patches/* ~/rpmbuild/SOURCES/
 rpmbuild -ba ./packaging/rpm/xpra.spec
-ls -s ${HOME}/rpmbuild/RPMS/*/
+ls -s ~/rpmbuild/RPMS/*/
 ```
-This builds fresh packages from git master.  
+This builds fresh packages from git master. \
 You can also use other branches, tags or download a [source release](https://xpra.org/src/) instead.
